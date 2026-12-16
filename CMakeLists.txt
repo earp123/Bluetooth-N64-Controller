@@ -37,6 +37,7 @@ add_subdirectory(lib/joybus)
 # BTstack configuration shared by both applications
 add_library(bridge_common INTERFACE)
 target_include_directories(bridge_common INTERFACE ${CMAKE_CURRENT_LIST_DIR}/common)
+target_link_libraries(bridge_common INTERFACE joybus_proto)
 
 # the two firmware images
 add_subdirectory(capture)

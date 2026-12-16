@@ -1,9 +1,14 @@
-// Joybus engine: one PIO state machine per bus, DMA-fed TX, IRQ-drained RX.
+// Joybus engine: one PIO state machine per port, polled from a dedicated core.
 //
-// Roles are a matter of usage, not configuration:
-//   host    - call joybus_send(), the reply arrives in the RX callback
-//   device  - wait for a command in the RX callback, answer with joybus_send()
-//   sniffer - never send; every frame on the wire arrives in the RX callback
+// The PIO program (joybus.pio) receives the first byte of a frame and then
+// waits for the CPU to say how many bits are left. That answer is due within
+// ~2 us, so the bus is driven from a tight polling loop (core 1, code in RAM),
+// not from an interrupt:
+//
+//   host   - joybus_host_xfer(): send a command, receive a reply of known length
+//   device - joybus_device_service(): answer commands via a handler
+//
+// Several ports can share one PIO block (one SM each, program loaded once).
 #ifndef JOYBUS_H
 #define JOYBUS_H
 
@@ -12,69 +17,73 @@
 #include <stdint.h>
 #include "hardware/pio.h"
 
-#define JOYBUS_MAX_FRAME_BYTES 40   // 0x03 write-pak is 35 bytes + stop bits
+#include "joybus_crc.h"
+#include "joybus_n64.h"
 
-// Stop bit selector for joybus_send()
+#define JOYBUS_MAX_FRAME_BYTES 40    // 0x03 write-pak command is 35 bytes
+
 typedef enum {
-    JOYBUS_STOP_AS_HOST,    // 1 us low: console -> controller
-    JOYBUS_STOP_AS_DEVICE,  // 2 us low: controller -> console
-} joybus_stop_t;
+    JOYBUS_OK = 0,
+    JOYBUS_NO_REPLY,      // nothing on the wire before the timeout
+    JOYBUS_SHORT,         // reply stopped early (no edge for 8 us mid-frame)
+    JOYBUS_LONG,          // bus still active after the expected reply
+    JOYBUS_ERR_ARG,
+} joybus_result_t;
 
-// A received frame: raw bit stream, MSB first, including stop bit(s).
-// A lone command or reply is 8*n + 1 bits. On a sniffed line the console's
-// command and the controller's reply usually arrive as ONE frame:
-// 8*n + 1 + 8*m + 1 bits (the reply follows the command stop bit within the
-// 4.5 us gap timeout). See joybus_frame_bytes() / joybus_bits_extract().
 typedef struct {
-    uint8_t  data[JOYBUS_MAX_FRAME_BYTES + 1];
-    uint32_t nbits;
-    bool     overflow;      // frame was longer than the buffer; data truncated
-} joybus_frame_t;
+    PIO      pio;              // NULL: any PIO block with room
+    uint     pin;
+    uint8_t  host_stop_loops;  // 0: default (JOYBUS_STOP_LOOPS_HOST, 1 us)
+    uint8_t  device_stop_loops;// 0: default (JOYBUS_STOP_LOOPS_DEVICE, 2 us)
+} joybus_config_t;
 
-typedef struct joybus joybus_t;
-typedef void (*joybus_rx_cb_t)(joybus_t *jb, const joybus_frame_t *frame, void *user);
+typedef struct {
+    uint32_t frames;           // complete frames received
+    uint32_t aborts;           // frames cut off mid-way (noise, short replies)
+    uint32_t no_reply;         // host: device silent
+    uint32_t long_replies;     // host: extra bits after the expected reply
+    uint32_t unknown;          // device: command the handler didn't know
+    uint32_t replies;          // device: replies sent
+} joybus_stats_t;
 
-struct joybus {
-    PIO  pio;
-    uint sm;
-    uint pin;
-    int  dma_ch;
-    uint32_t tx_words[JOYBUS_MAX_FRAME_BYTES + 2];
-    joybus_frame_t rx;      // frame being assembled (ISR context)
-    joybus_rx_cb_t cb;
-    void *cb_user;
-    uint32_t stats_frames;
-    uint32_t stats_overflow;
-};
+typedef struct {
+    PIO      pio;
+    uint     sm;
+    uint     pin;
+    uint     offset;
+    uint32_t hdr_host, hdr_device_stop;
+    joybus_stats_t stats;
+} joybus_t;
 
-// Claims a free PIO + SM (the program needs a PIO with all 32 instruction
-// slots free, so call before or after cyw43_arch_init() - either order works)
-// and a DMA channel. Returns false if no PIO/SM/DMA is available.
-bool joybus_init(joybus_t *jb, uint pin);
+// Claims an SM (loading the program into a PIO block if needed). Call from the
+// core that will run the bus loop. Returns false if no PIO/SM is free.
+bool joybus_init(joybus_t *jb, const joybus_config_t *cfg);
+void joybus_deinit(joybus_t *jb);
 
-// cb runs in PIO IRQ context (highest priority): keep it short.
-void joybus_set_rx_callback(joybus_t *jb, joybus_rx_cb_t cb, void *user);
+// ---- host ---------------------------------------------------------------------
+// Sends tx (1..JOYBUS_MAX_FRAME_BYTES bytes, 1 us stop bit) and receives
+// exactly rx_len bytes (the device's stop bit is consumed and dropped).
+// timeout_us counts from the end of our stop bit to the reply's first edge.
+// Blocking, busy-waits; call from the bus core.
+joybus_result_t joybus_host_xfer(joybus_t *jb, const uint8_t *tx, size_t tx_len,
+                                 uint8_t *rx, size_t rx_len, uint32_t timeout_us);
 
-// Queue a frame for transmission (returns false if the previous one is still
-// going out). Non-blocking: the DMA feeds the state machine.
-bool joybus_send(joybus_t *jb, const uint8_t *bytes, size_t len, joybus_stop_t stop);
-// True until the frame is fully on the wire and the SM is back to listening.
-bool joybus_tx_busy(const joybus_t *jb);
-// True when the SM is in its idle loop (not transmitting, not mid-frame).
-bool joybus_idle(const joybus_t *jb);
+// ---- device -------------------------------------------------------------------
+typedef struct {
+    // Full command length in bytes for this command byte, or <= 0 if unknown
+    // (the frame is then received to its end and ignored).
+    int (*cmd_len)(void *ctx, uint8_t cmd);
+    // Fill reply (JOYBUS_MAX_FRAME_BYTES) for a complete command; return its
+    // length, or 0 for no reply.
+    int (*handle)(void *ctx, const uint8_t *cmd, size_t len, uint8_t *reply);
+    void *ctx;
+} joybus_device_ops_t;
 
-// --- frame helpers ---------------------------------------------------------
+// Non-blocking until a frame starts; then blocks until it is answered
+// (<= ~200 us). Call in a tight loop. Returns true if a frame was handled.
+bool joybus_device_service(joybus_t *jb, const joybus_device_ops_t *ops);
 
-// Copy nbytes starting at bit offset bit_off (MSB-first) out of a frame.
-// Returns false if the frame is too short.
-bool joybus_bits_extract(const joybus_frame_t *f, uint32_t bit_off, uint8_t *out, size_t nbytes);
-
-// For a frame that is exactly one command or one reply (8*n + 1 bits):
-// copies the n payload bytes, returns n, or -1 if the shape is wrong.
-int joybus_frame_bytes(const joybus_frame_t *f, uint8_t *out, size_t max);
-
-// Known N64 command -> expected reply length (bytes), or -1 if unknown.
-int joybus_n64_reply_len(uint8_t cmd);
-int joybus_n64_cmd_len(uint8_t cmd);
+// Ready-made ops for an emulated N64 controller (see joybus_n64.h).
+joybus_device_ops_t joybus_n64_controller_ops(n64_controller_t *c);
 
 #endif

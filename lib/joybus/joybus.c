@@ -1,245 +1,255 @@
 #include "joybus.h"
 
-#include <string.h>
-#include "hardware/dma.h"
-#include "hardware/irq.h"
+#include "hardware/clocks.h"
+#include "hardware/sync.h"
 #include "pico/stdlib.h"
 #include "joybus.pio.h"
 
-// ---------------------------------------------------------------------------
-// instance registry: one PIO IRQ handler per PIO block services every joybus
-// state machine on that block
-// ---------------------------------------------------------------------------
-static joybus_t *s_inst[NUM_PIOS][4];
-static int       s_offset[NUM_PIOS];     // program offset per PIO, -1 if not loaded
-static bool      s_registry_ready;
+// Everything on the bus path runs from RAM: an XIP cache miss costs more than
+// the ~2 us the PIO gives us to supply the bit count.
+#define RAM(fn) __not_in_flash_func(fn)
 
-static void registry_init(void) {
-    if (s_registry_ready) return;
-    for (uint i = 0; i < NUM_PIOS; i++) s_offset[i] = -1;
-    s_registry_ready = true;
-}
+#define US_PER_BIT          4u
+#define FRAME_DEADLINE_US   400u    // longest frame (35 bytes) is ~145 us
+#define LONG_CHECK_US       8u      // bus must stay quiet this long after a reply
+#define QUIET_US            12u     // line high this long = bus idle (recovery)
 
 // ---------------------------------------------------------------------------
-// RX path (IRQ context)
+// program sharing: one copy per PIO block, refcounted
 // ---------------------------------------------------------------------------
-static inline void rx_push_word(joybus_t *jb, uint32_t w) {
-    uint32_t n = jb->rx.nbits >> 3;             // bytes so far
-    if (n < sizeof(jb->rx.data)) {
-        jb->rx.data[n] = (uint8_t)w;
-        jb->rx.nbits += 8;
-    } else {
-        jb->rx.overflow = true;
-    }
-}
+static int8_t  s_offset[NUM_PIOS] = { [0 ... NUM_PIOS - 1] = -1 };
+static uint8_t s_users[NUM_PIOS];
 
-static inline void rx_drain(joybus_t *jb) {
-    while (!pio_sm_is_rx_fifo_empty(jb->pio, jb->sm)) {
-        rx_push_word(jb, pio_sm_get(jb->pio, jb->sm));
-    }
-}
+bool joybus_init(joybus_t *jb, const joybus_config_t *cfg) {
+    *jb = (joybus_t){0};
+    jb->pin = cfg->pin;
 
-static void rx_finish(joybus_t *jb) {
-    joybus_frame_t *f = &jb->rx;
-    uint32_t n = f->nbits >> 3;
-    if (n == 0) {                               // no terminator?! treat as empty
-        f->nbits = 0;
-    } else {
-        // last byte is the terminator [k data][1][7-k zeros]
-        uint8_t t = f->data[n - 1];
-        uint32_t k;
-        if (t == 0) {
-            k = 0;                              // malformed; keep it simple
-        } else {
-            uint32_t p = __builtin_ctz(t);      // marker position
-            k = 7 - p;
-            f->data[n - 1] = t & (uint8_t)~((2u << p) - 1u);
-        }
-        f->nbits = 8 * (n - 1) + k;
-    }
-
-    // SM stalled because we did not drain the FIFO in time: data is suspect
-    uint32_t stall = 1u << (PIO_FDEBUG_RXSTALL_LSB + jb->sm);
-    if (jb->pio->fdebug & stall) {
-        jb->pio->fdebug = stall;
-        f->overflow = true;
-    }
-
-    jb->stats_frames++;
-    if (f->overflow) jb->stats_overflow++;
-    if (jb->cb) jb->cb(jb, f, jb->cb_user);
-
-    f->nbits = 0;
-    f->overflow = false;
-}
-
-static void service_pio(PIO pio) {
-    uint idx = pio_get_index(pio);
-    for (uint sm = 0; sm < 4; sm++) {
-        joybus_t *jb = s_inst[idx][sm];
-        if (!jb) continue;
-        rx_drain(jb);
-        if (pio_interrupt_get(pio, sm)) {
-            pio_interrupt_clear(pio, sm);
-            rx_drain(jb);                       // terminator lands 3 cycles before the flag
-            rx_finish(jb);
-        }
-    }
-}
-
-static void pio0_irq_handler(void) { service_pio(pio0); }
-static void pio1_irq_handler(void) { service_pio(pio1); }
-#if NUM_PIOS > 2
-static void pio2_irq_handler(void) { service_pio(pio2); }
+    PIO pio = cfg->pio;
+    int sm = -1;
+    uint offset = 0;
+    if (pio) {
+        uint i = pio_get_index(pio);
+        if (s_offset[i] < 0) {
+#if PICO_PIO_USE_GPIO_BASE
+            if (pio_set_gpio_base(pio, cfg->pin >= 32 ? 16 : 0) != PICO_OK) return false;
 #endif
-
-static irq_handler_t handler_for(PIO pio) {
-    switch (pio_get_index(pio)) {
-        case 0: return pio0_irq_handler;
-        case 1: return pio1_irq_handler;
-#if NUM_PIOS > 2
-        case 2: return pio2_irq_handler;
-#endif
-        default: return NULL;
+            if (!pio_can_add_program(pio, &joybus_program)) return false;
+            s_offset[i] = (int8_t)pio_add_program(pio, &joybus_program);
+        }
+        sm = pio_claim_unused_sm(pio, false);
+        if (sm < 0) return false;
+        offset = (uint)s_offset[i];
+    } else {
+        // reuse a block that already has the program, else find one with room
+        for (uint i = 0; i < NUM_PIOS && sm < 0; i++) {
+            if (s_offset[i] < 0) continue;
+            pio = pio_get_instance(i);
+            sm = pio_claim_unused_sm(pio, false);
+            offset = (uint)s_offset[i];
+        }
+        if (sm < 0) {
+            uint usm;
+            if (!pio_claim_free_sm_and_add_program_for_gpio_range(&joybus_program, &pio, &usm, &offset,
+                                                                  cfg->pin, 1, true)) {
+                return false;
+            }
+            sm = (int)usm;
+            s_offset[pio_get_index(pio)] = (int8_t)offset;
+        }
     }
+    s_users[pio_get_index(pio)]++;
+    jb->pio = pio;
+    jb->sm = (uint)sm;
+    jb->offset = offset;
+
+    uint host_loops = cfg->host_stop_loops ? cfg->host_stop_loops : JOYBUS_STOP_LOOPS_HOST;
+    uint dev_loops  = cfg->device_stop_loops ? cfg->device_stop_loops : JOYBUS_STOP_LOOPS_DEVICE;
+    jb->hdr_host        = host_loops;
+    jb->hdr_device_stop = dev_loops;
+
+    joybus_program_init(pio, jb->sm, offset, cfg->pin);
+    pio_interrupt_clear(pio, jb->sm);
+    pio_sm_set_enabled(pio, jb->sm, true);
+    return true;
+}
+
+void joybus_deinit(joybus_t *jb) {
+    if (!jb->pio) return;
+    uint i = pio_get_index(jb->pio);
+    pio_sm_set_enabled(jb->pio, jb->sm, false);
+    pio_sm_set_pindirs_with_mask(jb->pio, jb->sm, 0, 1u << jb->pin);   // release the line
+    pio_sm_unclaim(jb->pio, jb->sm);
+    if (--s_users[i] == 0) {
+        pio_remove_program(jb->pio, &joybus_program, (uint)s_offset[i]);
+        s_offset[i] = -1;
+    }
+    jb->pio = NULL;
 }
 
 // ---------------------------------------------------------------------------
-// init
+// low-level helpers (RAM)
 // ---------------------------------------------------------------------------
-static bool claim_sm(joybus_t *jb, uint pin) {
-    // reuse an already-loaded copy of the program if one has a free SM
-    for (uint i = 0; i < NUM_PIOS; i++) {
-        if (s_offset[i] < 0) continue;
-        PIO pio = pio_get_instance(i);
-        int sm = pio_claim_unused_sm(pio, false);
-        if (sm >= 0) {
-            jb->pio = pio;
-            jb->sm = (uint)sm;
-            return true;
+static inline bool rx_ready(const joybus_t *jb) { return !pio_sm_is_rx_fifo_empty(jb->pio, jb->sm); }
+static inline bool aborted(const joybus_t *jb)  { return pio_interrupt_get(jb->pio, jb->sm); }
+
+static inline bool in_idle(const joybus_t *jb) {
+    uint pc = pio_sm_get_pc(jb->pio, jb->sm) - jb->offset;
+    return pc >= joybus_offset_idle && pc < joybus_offset_idle + 3;
+}
+
+// Wait for the next RX word until deadline; false on timeout.
+static bool RAM(rx_get)(joybus_t *jb, uint32_t deadline, uint32_t *w) {
+    while (!rx_ready(jb)) {
+        if ((int32_t)(time_us_32() - deadline) >= 0) return false;
+    }
+    *w = pio_sm_get(jb->pio, jb->sm);
+    return true;
+}
+
+// After an abort flag: the SM pushes the partial byte right after raising
+// the flag. Drain it and clear the flag.
+static void RAM(abort_cleanup)(joybus_t *jb) {
+    uint32_t t = time_us_32();
+    while (!rx_ready(jb) && time_us_32() - t < 3) tight_loop_contents();
+    while (rx_ready(jb)) (void)pio_sm_get(jb->pio, jb->sm);
+    pio_interrupt_clear(jb->pio, jb->sm);
+    jb->stats.aborts++;
+}
+
+// Wait for a quiet bus, then put the SM back in its idle loop with empty FIFOs.
+static void RAM(recover)(joybus_t *jb) {
+    uint32_t start = time_us_32(), high_since = start;
+    while (time_us_32() - start < 1000) {
+        if (!gpio_get(jb->pin)) high_since = time_us_32();
+        else if (time_us_32() - high_since >= QUIET_US) break;
+    }
+    pio_sm_set_enabled(jb->pio, jb->sm, false);
+    pio_sm_set_pindirs_with_mask(jb->pio, jb->sm, 0, 1u << jb->pin);
+    pio_sm_clear_fifos(jb->pio, jb->sm);
+    pio_sm_restart(jb->pio, jb->sm);
+    pio_sm_exec(jb->pio, jb->sm, pio_encode_jmp(jb->offset + joybus_offset_idle));
+    pio_interrupt_clear(jb->pio, jb->sm);
+    pio_sm_set_enabled(jb->pio, jb->sm, true);
+}
+
+// Queue one frame. Words beyond the FIFO depth are fed as the SM drains it.
+static void RAM(tx_frame)(joybus_t *jb, const uint8_t *b, size_t len, uint32_t stop_loops) {
+    pio_sm_put_blocking(jb->pio, jb->sm, (uint32_t)(8 * len - 1) << 16 | stop_loops);
+    for (size_t i = 0; i < len; i += 4) {
+        uint32_t w = (uint32_t)b[i] << 24;
+        if (i + 1 < len) w |= (uint32_t)b[i + 1] << 16;
+        if (i + 2 < len) w |= (uint32_t)b[i + 2] << 8;
+        if (i + 3 < len) w |= (uint32_t)b[i + 3];
+        pio_sm_put_blocking(jb->pio, jb->sm, ~w);          // 1 = drive low
+    }
+}
+
+// Phase 2 of a frame whose first byte has been read: tell the SM how many bits
+// follow (stop bit included) and collect them. Returns false on abort/timeout.
+static bool RAM(rx_rest)(joybus_t *jb, uint32_t rest_bits, uint8_t *out, size_t nbytes, uint32_t deadline) {
+    pio_sm_put(jb->pio, jb->sm, rest_bits - 1);
+    for (size_t i = 0; i < nbytes; i++) {
+        uint32_t w;
+        if (!rx_get(jb, deadline, &w) || aborted(jb)) goto fail;
+        out[i] = (uint8_t)w;
+    }
+    uint32_t w;                                             // partial byte: the stop bit
+    if (!rx_get(jb, deadline, &w) || aborted(jb)) goto fail;
+    jb->stats.frames++;
+    return true;
+fail:
+    if (aborted(jb)) abort_cleanup(jb);
+    else recover(jb);                                       // SM wedged: should not happen
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// host
+// ---------------------------------------------------------------------------
+joybus_result_t RAM(joybus_host_xfer)(joybus_t *jb, const uint8_t *tx, size_t tx_len,
+                                      uint8_t *rx, size_t rx_len, uint32_t timeout_us) {
+    if (!tx_len || tx_len > JOYBUS_MAX_FRAME_BYTES || !rx_len || rx_len > JOYBUS_MAX_FRAME_BYTES) {
+        return JOYBUS_ERR_ARG;
+    }
+    // stale input (noise since the last call) would be mistaken for the reply
+    if (rx_ready(jb) || aborted(jb) || !in_idle(jb)) recover(jb);
+
+    uint32_t t0 = time_us_32();
+    tx_frame(jb, tx, tx_len, jb->hdr_host);
+    uint32_t deadline = t0 + (uint32_t)(8 * tx_len + 1) * US_PER_BIT + 2 + timeout_us;
+
+    uint32_t w;
+    if (!rx_get(jb, deadline, &w)) { jb->stats.no_reply++; return JOYBUS_NO_REPLY; }
+    if (aborted(jb)) { abort_cleanup(jb); return JOYBUS_SHORT; }
+    rx[0] = (uint8_t)w;
+
+    if (!rx_rest(jb, (uint32_t)(rx_len - 1) * 8 + 1, rx + 1, rx_len - 1, time_us_32() + FRAME_DEADLINE_US)) {
+        return JOYBUS_SHORT;
+    }
+
+    // An over-long reply keeps clocking. Let the device's stop bit finish
+    // (2 us low, sampled at ~1.75 us), then the line must stay quiet.
+    uint32_t t = time_us_32();
+    while (!gpio_get(jb->pin) && time_us_32() - t < 3) tight_loop_contents();
+    t = time_us_32();
+    while (time_us_32() - t < LONG_CHECK_US) {
+        if (rx_ready(jb) || !gpio_get(jb->pin)) {
+            jb->stats.long_replies++;
+            recover(jb);
+            return JOYBUS_LONG;
         }
     }
-    // otherwise find a PIO with all 32 slots free
-    PIO pio; uint sm, offset;
-    if (!pio_claim_free_sm_and_add_program_for_gpio_range(&joybus_program, &pio, &sm, &offset, pin, 1, true)) {
+    return JOYBUS_OK;
+}
+
+// ---------------------------------------------------------------------------
+// device
+// ---------------------------------------------------------------------------
+bool RAM(joybus_device_service)(joybus_t *jb, const joybus_device_ops_t *ops) {
+    if (!rx_ready(jb)) {
+        if (aborted(jb)) abort_cleanup(jb);                 // noise / runt (< 8 bits)
         return false;
     }
-    s_offset[pio_get_index(pio)] = (int)offset;
-    jb->pio = pio;
-    jb->sm = sm;
-    return true;
-}
+    uint32_t w = pio_sm_get(jb->pio, jb->sm);
+    if (aborted(jb)) { abort_cleanup(jb); return false; }
 
-bool joybus_init(joybus_t *jb, uint pin) {
-    registry_init();
-    memset(jb, 0, sizeof(*jb));
-    jb->pin = pin;
+    uint8_t cmd[JOYBUS_MAX_FRAME_BYTES];
+    cmd[0] = (uint8_t)w;
+    int n = ops->cmd_len(ops->ctx, cmd[0]);                 // must be quick: ~2 us budget for the whole step
+    uint32_t deadline = time_us_32() + FRAME_DEADLINE_US;
 
-    if (!claim_sm(jb, pin)) return false;
-
-    jb->dma_ch = dma_claim_unused_channel(false);
-    if (jb->dma_ch < 0) return false;
-    dma_channel_config dc = dma_channel_get_default_config((uint)jb->dma_ch);
-    channel_config_set_transfer_data_size(&dc, DMA_SIZE_32);
-    channel_config_set_read_increment(&dc, true);
-    channel_config_set_write_increment(&dc, false);
-    channel_config_set_dreq(&dc, pio_get_dreq(jb->pio, jb->sm, true));
-    dma_channel_configure((uint)jb->dma_ch, &dc, &jb->pio->txf[jb->sm], jb->tx_words, 0, false);
-
-    uint idx = pio_get_index(jb->pio);
-    s_inst[idx][jb->sm] = jb;
-
-    joybus_program_init(jb->pio, jb->sm, (uint)s_offset[idx], pin);
-
-    // IRQ: RX FIFO not empty + SM "frame complete" flag, highest priority
-    uint irqn = pio_get_irq_num(jb->pio, 0);
-    irq_handler_t h = handler_for(jb->pio);
-    if (irq_get_exclusive_handler(irqn) != h) {
-        irq_set_exclusive_handler(irqn, h);
-        irq_set_priority(irqn, PICO_HIGHEST_IRQ_PRIORITY);
-        irq_set_enabled(irqn, true);
+    if (n <= 0 || n > JOYBUS_MAX_FRAME_BYTES) {
+        // unknown length: receive until the line goes quiet, then ignore
+        pio_sm_put(jb->pio, jb->sm, 0xFFFFu);
+        while (!aborted(jb) && (int32_t)(time_us_32() - deadline) < 0) {
+            while (rx_ready(jb)) (void)pio_sm_get(jb->pio, jb->sm);
+        }
+        if (aborted(jb)) abort_cleanup(jb); else recover(jb);
+        jb->stats.unknown++;
+        return true;
     }
-    pio_set_irq0_source_enabled(jb->pio, (enum pio_interrupt_source)(pis_sm0_rx_fifo_not_empty + jb->sm), true);
-    pio_set_irq0_source_enabled(jb->pio, (enum pio_interrupt_source)(pis_interrupt0 + jb->sm), true);
 
-    pio_sm_set_enabled(jb->pio, jb->sm, true);
-    return true;
-}
+    if (!rx_rest(jb, (uint32_t)(n - 1) * 8 + 1, cmd + 1, (size_t)n - 1, deadline)) return true;
 
-void joybus_set_rx_callback(joybus_t *jb, joybus_rx_cb_t cb, void *user) {
-    jb->cb_user = user;
-    __compiler_memory_barrier();
-    jb->cb = cb;
-}
-
-// ---------------------------------------------------------------------------
-// TX
-// ---------------------------------------------------------------------------
-bool joybus_idle(const joybus_t *jb) {
-    // idle loop = first 3 instructions + the `jmp pin idle` at joybus_offset_rx_poll
-    uint pc = pio_sm_get_pc(jb->pio, jb->sm) - (uint)s_offset[pio_get_index(jb->pio)];
-    return pc < 3 || pc == joybus_offset_rx_poll;
-}
-
-bool joybus_tx_busy(const joybus_t *jb) {
-    // DMA still feeding, words still queued, or the SM still clocking out
-    // (or receiving): queueing a header now would corrupt the bus.
-    return dma_channel_is_busy((uint)jb->dma_ch)
-        || !pio_sm_is_tx_fifo_empty(jb->pio, jb->sm)
-        || !joybus_idle(jb);
-}
-
-bool joybus_send(joybus_t *jb, const uint8_t *bytes, size_t len, joybus_stop_t stop) {
-    if (len == 0 || len > JOYBUS_MAX_FRAME_BYTES) return false;
-    if (joybus_tx_busy(jb)) return false;
-
-    uint32_t *w = jb->tx_words;
-    *w++ = (uint32_t)(8 * len - 1) << 16;
-    for (size_t i = 0; i < len; i++) *w++ = (uint32_t)(uint8_t)~bytes[i] << 24;
-    *w++ = (uint32_t)(stop == JOYBUS_STOP_AS_DEVICE ? JOYBUS_STOP_LOOPS_DEVICE : JOYBUS_STOP_LOOPS_HOST) << 24;
-
-    dma_channel_set_read_addr((uint)jb->dma_ch, jb->tx_words, false);
-    dma_channel_set_trans_count((uint)jb->dma_ch, (uint32_t)(len + 2), true);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// frame helpers
-// ---------------------------------------------------------------------------
-bool joybus_bits_extract(const joybus_frame_t *f, uint32_t bit_off, uint8_t *out, size_t nbytes) {
-    if (bit_off + 8 * nbytes > f->nbits) return false;
-    uint32_t byte = bit_off >> 3, sh = bit_off & 7;
-    for (size_t i = 0; i < nbytes; i++, byte++) {
-        uint16_t v = (uint16_t)f->data[byte] << 8;
-        if (byte + 1 < sizeof(f->data)) v |= f->data[byte + 1];
-        out[i] = (uint8_t)(v >> (8 - sh));
+    uint8_t reply[JOYBUS_MAX_FRAME_BYTES];
+    int r = ops->handle(ops->ctx, cmd, (size_t)n, reply);
+    if (r > 0 && r <= JOYBUS_MAX_FRAME_BYTES) {
+        tx_frame(jb, reply, (size_t)r, jb->hdr_device_stop);
+        jb->stats.replies++;
+    } else {
+        jb->stats.unknown++;
     }
     return true;
 }
 
-int joybus_frame_bytes(const joybus_frame_t *f, uint8_t *out, size_t max) {
-    if (f->nbits < 9 || (f->nbits - 1) % 8 != 0) return -1;
-    size_t n = (f->nbits - 1) / 8;
-    if (n > max) return -1;
-    memcpy(out, f->data, n);
-    return (int)n;
+// ---------------------------------------------------------------------------
+// N64 controller adapter
+// ---------------------------------------------------------------------------
+static int RAM(n64_ops_cmd_len)(void *ctx, uint8_t cmd) { (void)ctx; return n64_cmd_len(cmd); }
+static int RAM(n64_ops_handle)(void *ctx, const uint8_t *cmd, size_t len, uint8_t *reply) {
+    return n64_controller_handle((n64_controller_t *)ctx, cmd, len, reply);
 }
 
-int joybus_n64_cmd_len(uint8_t cmd) {
-    switch (cmd) {
-        case 0x00: case 0xFF: case 0x01: return 1;
-        case 0x02: return 3;    // cmd + 2 address bytes
-        case 0x03: return 35;   // cmd + 2 address bytes + 32 data bytes
-        default:   return -1;
-    }
-}
-
-int joybus_n64_reply_len(uint8_t cmd) {
-    switch (cmd) {
-        case 0x00: case 0xFF: return 3;
-        case 0x01: return 4;
-        case 0x02: return 33;   // 32 data bytes + CRC
-        case 0x03: return 1;    // CRC
-        default:   return -1;
-    }
+joybus_device_ops_t joybus_n64_controller_ops(n64_controller_t *c) {
+    return (joybus_device_ops_t){ .cmd_len = n64_ops_cmd_len, .handle = n64_ops_handle, .ctx = c };
 }
