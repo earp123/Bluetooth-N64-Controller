@@ -4,6 +4,7 @@ target_link_libraries(emulator
     joybus
     bridge_common
     pico_stdlib
+    pico_multicore
     pico_cyw43_arch_none
     pico_btstack_cyw43
     pico_btstack_ble

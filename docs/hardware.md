@@ -33,9 +33,25 @@ are **GND – DATA – 3V3** left to right. Verify with a meter before powering.
 |--------------|--------|--------------------------------------------------|
 | GND          | GND    | common ground is required                        |
 | DATA         | GP16   | the console provides the pull-up; add nothing    |
-| 3V3          | —      | **leave unconnected**; power the Pico from USB   |
+| 3V3          | VSYS via Schottky (D1), or nothing | see power options below |
 
 The console's data line is 3.3 V logic, directly compatible with the RP2040.
+
+**Power options**
+
+- *USB (bench / bring-up):* leave console 3V3 unconnected.
+- *From the console (installed):* console 3V3 → anode of a Schottky diode
+  (e.g. 1N5817 / BAT54) → cathode to **VSYS** (pin 39). VSYS accepts
+  1.8–5.5 V and the on-board buck-boost makes a clean 3.3 V from it. The
+  diode stops USB 5 V from back-feeding the console's 3.3 V rail when you
+  plug in USB for flashing or logs. Never feed the console 3V3 into the
+  Pico's **3V3** pin: with USB attached two regulators fight.
+- Budget: Pico W with BLE connected draws roughly 30–50 mA. The console's
+  controller-port 3.3 V also feeds paks; this has not been measured on this
+  build — check it on the bench before closing the case.
+
+The emulator answers the console as soon as it boots (neutral controller,
+nothing pressed), before BLE is up, so the console always sees a controller.
 
 ## Sniffing a real console + controller
 
@@ -51,5 +67,8 @@ as one merged frame (the reply starts inside the 4.5 µs end-of-frame gap);
 - Console stop bit 1 µs low; controller stop bit 2 µs low.
 - Rise time on GP16 after release should be well under 0.5 µs (R1 × cable C).
 - A real controller answers a few µs after the console's stop bit. The emulator
-  answers ~7 µs after it (4.5 µs gap timeout + IRQ + DMA start) — well within
-  what the PIF tolerates.
+  answers ~7 µs after it (4.5 µs gap timeout + IRQ + DMA start). The console
+  allows a device about 62.5 µs to start replying
+  ([n64brew: Joybus Protocol](https://n64brew.dev/wiki/Joybus_Protocol)), so
+  there is ~8x margin. The reply path runs from RAM on core 1, so BLE/radio
+  work on core 0 cannot push it out.

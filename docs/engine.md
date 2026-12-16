@@ -67,8 +67,9 @@ console stop bit ends ─┬─ 4.5 µs gap timeout
                        └─ first reply bit at roughly +7 µs
 ```
 
-A real controller answers in ~2–3 µs. The PIF is lenient enough that
-bit-banged emulators with 5–10 µs latency work; if a game turns out to be
+A real controller answers in ~2–3 µs. The console gives a device about
+62.5 µs to start its reply (n64brew Joybus Protocol page), so ~7 µs has a wide
+margin; if a game turns out to be
 picky, shorten `set x, 17` in the RX gap loop (each count is 0.25 µs, keep
 ≥ 1 µs margin above the 3 µs high phase of a "1" bit).
 

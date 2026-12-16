@@ -21,9 +21,10 @@ static void registry_init(void) {
 }
 
 // ---------------------------------------------------------------------------
-// RX path (IRQ context)
+// RX path (IRQ context). The whole IRQ -> callback -> joybus_send path lives
+// in RAM so the reply never waits on an XIP cache miss.
 // ---------------------------------------------------------------------------
-static inline void rx_push_word(joybus_t *jb, uint32_t w) {
+static inline void __not_in_flash_func(rx_push_word)(joybus_t *jb, uint32_t w) {
     uint32_t n = jb->rx.nbits >> 3;             // bytes so far
     if (n < sizeof(jb->rx.data)) {
         jb->rx.data[n] = (uint8_t)w;
@@ -33,13 +34,13 @@ static inline void rx_push_word(joybus_t *jb, uint32_t w) {
     }
 }
 
-static inline void rx_drain(joybus_t *jb) {
+static inline void __not_in_flash_func(rx_drain)(joybus_t *jb) {
     while (!pio_sm_is_rx_fifo_empty(jb->pio, jb->sm)) {
         rx_push_word(jb, pio_sm_get(jb->pio, jb->sm));
     }
 }
 
-static void rx_finish(joybus_t *jb) {
+static void __not_in_flash_func(rx_finish)(joybus_t *jb) {
     joybus_frame_t *f = &jb->rx;
     uint32_t n = f->nbits >> 3;
     if (n == 0) {                               // no terminator?! treat as empty
@@ -51,7 +52,8 @@ static void rx_finish(joybus_t *jb) {
         if (t == 0) {
             k = 0;                              // malformed; keep it simple
         } else {
-            uint32_t p = __builtin_ctz(t);      // marker position
+            uint32_t p = 0;                     // marker position (no CTZ on M0+, avoid a libgcc call in flash)
+            while (!(t & (1u << p))) p++;
             k = 7 - p;
             f->data[n - 1] = t & (uint8_t)~((2u << p) - 1u);
         }
@@ -73,7 +75,7 @@ static void rx_finish(joybus_t *jb) {
     f->overflow = false;
 }
 
-static void service_pio(PIO pio) {
+static void __not_in_flash_func(service_pio)(PIO pio) {
     uint idx = pio_get_index(pio);
     for (uint sm = 0; sm < 4; sm++) {
         joybus_t *jb = s_inst[idx][sm];
@@ -87,10 +89,10 @@ static void service_pio(PIO pio) {
     }
 }
 
-static void pio0_irq_handler(void) { service_pio(pio0); }
-static void pio1_irq_handler(void) { service_pio(pio1); }
+static void __not_in_flash_func(pio0_irq_handler)(void) { service_pio(pio0); }
+static void __not_in_flash_func(pio1_irq_handler)(void) { service_pio(pio1); }
 #if NUM_PIOS > 2
-static void pio2_irq_handler(void) { service_pio(pio2); }
+static void __not_in_flash_func(pio2_irq_handler)(void) { service_pio(pio2); }
 #endif
 
 static irq_handler_t handler_for(PIO pio) {
@@ -175,13 +177,13 @@ void joybus_set_rx_callback(joybus_t *jb, joybus_rx_cb_t cb, void *user) {
 // ---------------------------------------------------------------------------
 // TX
 // ---------------------------------------------------------------------------
-bool joybus_idle(const joybus_t *jb) {
+bool __not_in_flash_func(joybus_idle)(const joybus_t *jb) {
     // idle loop = first 3 instructions + the `jmp pin idle` at joybus_offset_rx_poll
     uint pc = pio_sm_get_pc(jb->pio, jb->sm) - (uint)s_offset[pio_get_index(jb->pio)];
     return pc < 3 || pc == joybus_offset_rx_poll;
 }
 
-bool joybus_tx_busy(const joybus_t *jb) {
+bool __not_in_flash_func(joybus_tx_busy)(const joybus_t *jb) {
     // DMA still feeding, words still queued, or the SM still clocking out
     // (or receiving): queueing a header now would corrupt the bus.
     return dma_channel_is_busy((uint)jb->dma_ch)
@@ -189,7 +191,7 @@ bool joybus_tx_busy(const joybus_t *jb) {
         || !joybus_idle(jb);
 }
 
-bool joybus_send(joybus_t *jb, const uint8_t *bytes, size_t len, joybus_stop_t stop) {
+bool __not_in_flash_func(joybus_send)(joybus_t *jb, const uint8_t *bytes, size_t len, joybus_stop_t stop) {
     if (len == 0 || len > JOYBUS_MAX_FRAME_BYTES) return false;
     if (joybus_tx_busy(jb)) return false;
 
@@ -217,7 +219,7 @@ bool joybus_bits_extract(const joybus_frame_t *f, uint32_t bit_off, uint8_t *out
     return true;
 }
 
-int joybus_frame_bytes(const joybus_frame_t *f, uint8_t *out, size_t max) {
+int __not_in_flash_func(joybus_frame_bytes)(const joybus_frame_t *f, uint8_t *out, size_t max) {
     if (f->nbits < 9 || (f->nbits - 1) % 8 != 0) return -1;
     size_t n = (f->nbits - 1) / 8;
     if (n > max) return -1;

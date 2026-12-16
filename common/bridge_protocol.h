@@ -66,6 +66,6 @@ typedef union {
 #define BRIDGE_CONN_INTERVAL_MIN  6
 #define BRIDGE_CONN_INTERVAL_MAX  6
 #define BRIDGE_CONN_LATENCY       0
-#define BRIDGE_SUPERVISION_TO     100    // units of 10 ms -> 1 s
+#define BRIDGE_SUPERVISION_TO     20     // units of 10 ms -> 200 ms: a dropped link goes neutral fast
 
 #endif
