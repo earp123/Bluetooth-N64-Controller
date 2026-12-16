@@ -16,6 +16,8 @@ add_library(capture_core STATIC
     ${ROOT}/capture/battery.c
     ${ROOT}/capture/power.c
     ${ROOT}/capture/combo.c
+    ${ROOT}/lib/joybus/joybus_crc.c
+    ${ROOT}/lib/joybus/joybus_n64.c
 )
 target_include_directories(capture_core PUBLIC ${ROOT}/capture ${ROOT}/common ${ROOT}/lib/joybus ${CMAKE_CURRENT_LIST_DIR})
 

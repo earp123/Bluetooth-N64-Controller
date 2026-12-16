@@ -6,6 +6,7 @@
 #include "pico/flash.h"
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
+#include "hardware/sync.h"
 #include "pico/sync.h"
 
 static controller_t       s_ctrl;
@@ -37,7 +38,11 @@ void ctrl_task_step(void) {
     uint8_t reply[CONTROLLER_MAX_REPLY];
     controller_set_rumble(&s_ctrl, s_rumble_req);
     controller_next(&s_ctrl, &x);
+    // the engine needs the CPU within ~2 us of the first reply byte: no IRQs
+    // on this core during the transaction (it is at most ~1.5 ms for a pak write)
+    uint32_t irq = save_and_disable_interrupts();
     int n = bus_xfer(x.cmd, x.cmd_len, reply, x.reply_len);
+    restore_interrupts(irq);
     controller_result(&s_ctrl, reply, n);
     publish();
 }

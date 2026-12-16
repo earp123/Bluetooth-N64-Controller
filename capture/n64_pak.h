@@ -1,8 +1,5 @@
-// Controller pak bus helpers: address/data CRCs and 0x02/0x03 frame builders.
-// Pure C (no Pico headers) so it builds and is unit-tested on the host.
-//
-// TODO: move into lib/joybus once the shared library rework lands, so the
-// receiver (which emulates paks to the console) uses the same code.
+// Controller pak frame builders (0x02 read / 0x03 write) and well-known pak
+// addresses. CRCs come from lib/joybus/joybus_crc.h. Pure C, host-tested.
 #ifndef N64_PAK_H
 #define N64_PAK_H
 
