@@ -46,9 +46,9 @@ The console's data line is 3.3 V logic, directly compatible with the RP2040.
   diode stops USB 5 V from back-feeding the console's 3.3 V rail when you
   plug in USB for flashing or logs. Never feed the console 3V3 into the
   Pico's **3V3** pin: with USB attached two regulators fight.
-- Budget: Pico W with BLE connected draws roughly 30–50 mA. The console's
-  controller-port 3.3 V also feeds paks; this has not been measured on this
-  build — check it on the bench before closing the case.
+- Budget: Pico W with BLE connected draws roughly 30–50 mA, less than the
+  Pi Zero W receiver that previously ran from this same controller-port 3.3 V
+  without trouble. A pak on that port shares the rail, but v1 reports no pak.
 
 The emulator answers the console as soon as it boots (neutral controller,
 nothing pressed), before BLE is up, so the console always sees a controller.
