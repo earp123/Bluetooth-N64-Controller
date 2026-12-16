@@ -19,6 +19,19 @@ That is the whole trick — **no diode is needed** on either board.
 | GND             | GND           |                                        |
 | DATA            | GP16          | **1 kΩ pull-up from GP16 to 3V3** (R1) |
 | 3V3 (VCC)       | 3V3 (OUT)     | controller draws a few mA              |
+| —               | VSYS + GND    | 1S LiPo (3.0–4.2 V), see below         |
+
+**Battery.** Feed a single-cell LiPo into VSYS (pin 39) through a Schottky
+diode (Pico datasheet §4.5) so USB can be plugged in at the same time; charge
+it with an external charger board (e.g. TP4056). The firmware reads VSYS on
+ADC3 every 10 s and publishes it as the standard BLE Battery Service (0x180F),
+mapped to a LiPo discharge curve, so phones and the receiver can read it.
+The diode drop makes the reported level read a little low (~0.2–0.3 V).
+
+**Status LED (capture Pico).** Short blink every second = waiting for the
+receiver; slow flash = receiver linked, no controller answering; solid =
+linked and streaming. USB serial prints a `stats:` line every 10 s (polls,
+good replies, bad replies, notifies, VSYS).
 
 R1 is mandatory. The RP2040's internal pull-up (~50 kΩ) is enabled as a
 backup, but with cable capacitance it rises in several µs and the receiver

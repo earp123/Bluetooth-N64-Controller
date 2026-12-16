@@ -10,3 +10,6 @@ PRIMARY_SERVICE, 8e4a6c90-0b2d-4c5a-9a7e-3f1d2b8c6e54
 CHARACTERISTIC, 8e4a6c91-0b2d-4c5a-9a7e-3f1d2b8c6e54, READ | NOTIFY | DYNAMIC,
 // rumble: 1 byte, written by the emulator side (future)
 CHARACTERISTIC, 8e4a6c92-0b2d-4c5a-9a7e-3f1d2b8c6e54, WRITE_WITHOUT_RESPONSE | DYNAMIC,
+
+// standard Battery Service: VSYS mapped to a 1S LiPo percentage
+#import <battery_service.gatt>

@@ -6,6 +6,8 @@ target_link_libraries(capture
     joybus
     bridge_common
     pico_stdlib
+    hardware_adc
+    hardware_watchdog
     pico_cyw43_arch_none
     pico_btstack_cyw43
     pico_btstack_ble
