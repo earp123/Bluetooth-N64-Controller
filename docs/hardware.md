@@ -28,10 +28,7 @@ ADC3 every 10 s and publishes it as the standard BLE Battery Service (0x180F),
 mapped to a LiPo discharge curve, so phones and the receiver can read it.
 The diode drop makes the reported level read a little low (~0.2–0.3 V).
 
-**Status LED (capture Pico).** Short blink every second = waiting for the
-receiver; slow flash = receiver linked, no controller answering; solid =
-linked and streaming. USB serial prints a `stats:` line every 10 s (polls,
-good replies, bad replies, notifies, VSYS).
+Status LED, pairing and sleep behaviour: see `docs/capture.md`.
 
 R1 is mandatory. The RP2040's internal pull-up (~50 kΩ) is enabled as a
 backup, but with cable capacitance it rises in several µs and the receiver

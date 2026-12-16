@@ -51,21 +51,74 @@ typedef union {
     } b;
 } n64_state_t;
 
-// ---- BLE -------------------------------------------------------------------------
+// ---- BLE (contract v2) ---------------------------------------------------------------
 // Capture Pico = GATT server (peripheral). Emulator Pico = GATT client (central).
-//   service  8e4a6c90-...   N64 bridge
-//   state    8e4a6c91-...   READ | NOTIFY, 4 bytes: n64_state_t.raw, notified on change
-//   rumble   8e4a6c92-...   WRITE_WITHOUT_RESPONSE, 1 byte: 0 = off, 1 = on (future)
+// Owned by the capture side; change only together with the receiver.
+//
+//   service  8e4a6c90-...   N64 bridge (128-bit UUID in the ADV data, not the scan response)
+//   report   8e4a6c91-...   READ | NOTIFY, 8 bytes bridge_report_t. Notified on any
+//                           change; seq increments on every notify. Encrypted link required.
+//   rumble   8e4a6c92-...   WRITE_WITHOUT_RESPONSE, 1 byte: 0 = off, 1 = on. Ignored
+//                           unless the report says a rumble pak is present.
+//   info     8e4a6c93-...   READ, 4 bytes bridge_info_t. Central checks protocol_version
+//                           and disconnects on mismatch.
+//
+// Bonding: LE Secure Connections, Just Works. After bonding each side accepts
+// only its bonded peer. The capture side opens a 60 s pairing window when it
+// has no bond, or when the re-pair gesture is held on the controller
+// (L + R + Z + D-up for 3 s); while the window is open the ADV manufacturer
+// data carries BRIDGE_ADV_PAIRING. A central with no bond connects only to an
+// advertiser showing that flag.
+#define BRIDGE_PROTOCOL_VERSION 2
+
 #define BRIDGE_UUID_SERVICE  0x8e,0x4a,0x6c,0x90,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
-#define BRIDGE_UUID_STATE    0x8e,0x4a,0x6c,0x91,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
+#define BRIDGE_UUID_REPORT   0x8e,0x4a,0x6c,0x91,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
+#define BRIDGE_UUID_STATE    BRIDGE_UUID_REPORT     // v1 name
 #define BRIDGE_UUID_RUMBLE   0x8e,0x4a,0x6c,0x92,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
+#define BRIDGE_UUID_INFO     0x8e,0x4a,0x6c,0x93,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
 
 #define BRIDGE_DEVICE_NAME   "N64 Bridge"
+
+// report.flags
+#define BRIDGE_FLAG_CONTROLLER     0x01    // controller answering; else state is neutral
+#define BRIDGE_FLAG_PAK            0x02    // something is in the pak slot
+#define BRIDGE_FLAG_PAK_TYPE_SHIFT 2       // bits 2-3: bridge_pak_t
+#define BRIDGE_FLAG_PAK_TYPE_MASK  0x0C
+#define BRIDGE_FLAG_LOW_BATTERY    0x10
+
+typedef enum {
+    BRIDGE_PAK_NONE     = 0,
+    BRIDGE_PAK_RUMBLE   = 1,
+    BRIDGE_PAK_OTHER    = 2,   // memory pak or unidentified
+    BRIDGE_PAK_TRANSFER = 3,
+} bridge_pak_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t seq;
+    uint8_t flags;
+    uint8_t state[4];          // n64_state_t.raw, exactly as the controller sent it
+    uint8_t battery_percent;   // 0-100, 0xFF = unknown
+    uint8_t reserved;          // 0
+} bridge_report_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t protocol_version;  // BRIDGE_PROTOCOL_VERSION
+    uint8_t fw_major;
+    uint8_t fw_minor;
+    uint8_t board_id;
+} bridge_info_t;
+
+_Static_assert(sizeof(bridge_report_t) == 8, "report is 8 bytes on air");
+_Static_assert(sizeof(bridge_info_t) == 4, "info is 4 bytes on air");
+
+// ADV manufacturer-specific data: AD type 0xFF, company id (LE), version, adv flags
+#define BRIDGE_ADV_COMPANY_ID   0xFFFF     // "no company" test id until a real one is assigned
+#define BRIDGE_ADV_PAIRING      0x01
 
 // Connection interval, units of 1.25 ms. 6 = 7.5 ms, the BLE minimum.
 #define BRIDGE_CONN_INTERVAL_MIN  6
 #define BRIDGE_CONN_INTERVAL_MAX  6
 #define BRIDGE_CONN_LATENCY       0
-#define BRIDGE_SUPERVISION_TO     100    // units of 10 ms -> 1 s
+#define BRIDGE_SUPERVISION_TO     20     // units of 10 ms -> 200 ms
 
 #endif

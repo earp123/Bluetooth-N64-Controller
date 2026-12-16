@@ -8,6 +8,7 @@
 // BTstack features that can be enabled
 #define ENABLE_LE_PERIPHERAL
 #define ENABLE_LE_CENTRAL
+#define ENABLE_LE_SECURE_CONNECTIONS   // bonding (contract v2)
 #define ENABLE_LOG_INFO
 #define ENABLE_LOG_ERROR
 #define ENABLE_PRINTF_HEXDUMP

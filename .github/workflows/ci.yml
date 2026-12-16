@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests (host, ASan + UBSan)
+        run: |
+          if [ -f tests/CMakeLists.txt ]; then src=tests; else src=tests/capture; fi
+          cmake -S "$src" -B build-tests -G Ninja
+          cmake --build build-tests
+          ctest --test-dir build-tests --output-on-failure
+
+  firmware:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        board: [pico_w, pico2_w]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
+      - name: pico-sdk 2.2.0
+        uses: actions/cache@v4
+        id: sdk
+        with:
+          path: pico-sdk
+          key: pico-sdk-2.2.0
+      - if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 -b 2.2.0 https://github.com/raspberrypi/pico-sdk.git
+          git -C pico-sdk submodule update --init --depth 1 lib/btstack lib/cyw43-driver lib/tinyusb lib/lwip lib/mbedtls
+      - name: Build
+        env:
+          PICO_SDK_PATH: ${{ github.workspace }}/pico-sdk
+        run: |
+          cmake -S . -B build -G Ninja -DPICO_BOARD=${{ matrix.board }}
+          ninja -C build
+      - name: PIO simulator
+        run: |
+          hdr=$(find build -name 'joybus*.pio.h' | head -1)
+          python3 tools/piosim.py "$hdr"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.board }}
+          path: |
+            build/capture/capture.uf2
+            build/emulator/emulator.uf2

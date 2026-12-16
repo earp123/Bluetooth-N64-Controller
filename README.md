@@ -8,8 +8,8 @@ N64 controller ─Joybus─▶ capture Pico ─BLE (7.5 ms)─▶ emulator Pico 
 
 - `lib/joybus/` — a single PIO program that is host, device **and** sniffer
   on one pin. Reusable for any Joybus device you want to emulate or tap.
-- `capture/` — identifies then polls the controller (2 ms while linked), pushes
-  state changes over a GATT notify characteristic; battery service + status LED.
+- `capture/` — controller-side firmware: Joybus host on core 1, bonded BLE
+  peripheral on core 0, rumble pak, battery, sleep. See `docs/capture.md`.
 - `emulator/` — answers the console as a controller from a cached state;
   BLE updates the cache. The console never waits on the radio.
 - `docs/hardware.md` — wiring (one 1 kΩ resistor, no diode).
