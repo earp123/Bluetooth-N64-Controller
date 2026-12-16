@@ -19,6 +19,16 @@ That is the whole trick — **no diode is needed** on either board.
 | GND             | GND           |                                        |
 | DATA            | GP16          | **1 kΩ pull-up from GP16 to 3V3** (R1) |
 | 3V3 (VCC)       | 3V3 (OUT)     | controller draws a few mA              |
+| —               | VSYS + GND    | 1S LiPo (3.0–4.2 V), see below         |
+
+**Battery.** Feed a single-cell LiPo into VSYS (pin 39) through a Schottky
+diode (Pico datasheet §4.5) so USB can be plugged in at the same time; charge
+it with an external charger board (e.g. TP4056). The firmware reads VSYS on
+ADC3 every 10 s and publishes it as the standard BLE Battery Service (0x180F),
+mapped to a LiPo discharge curve, so phones and the receiver can read it.
+The diode drop makes the reported level read a little low (~0.2–0.3 V).
+
+Status LED, pairing and sleep behaviour: see `docs/capture.md`.
 
 R1 is mandatory. The RP2040's internal pull-up (~50 kΩ) is enabled as a
 backup, but with cable capacitance it rises in several µs and the receiver
@@ -48,27 +58,20 @@ The console's data line is 3.3 V logic, directly compatible with the RP2040.
   Pico's **3V3** pin: with USB attached two regulators fight.
 - Budget: Pico W with BLE connected draws roughly 30–50 mA, less than the
   Pi Zero W receiver that previously ran from this same controller-port 3.3 V
-  without trouble. A pak on that port shares the rail, but v1 reports no pak.
+  without trouble. A real pak is never plugged into the emulator side (the
+  rumble pak is emulated), so nothing else shares that rail.
 
 The emulator answers the console as soon as it boots (neutral controller,
 nothing pressed), before BLE is up, so the console always sees a controller.
-
-## Sniffing a real console + controller
-
-Tap DATA and GND of a live link into GP16/GND of any Pico running this engine
-and never call `joybus_send()`. Every frame on the wire arrives in the RX
-callback. The console's command and the controller's reply usually come back
-as one merged frame (the reply starts inside the 4.5 µs end-of-frame gap);
-`joybus_bits_extract()` slices it using the command → reply-length table.
+Status LED and pairing: see `docs/emulator.md`.
 
 ## Scope checklist
 
 - Bit period 4.0 µs; "0" = 3 µs low / 1 µs high; "1" = 1 µs low / 3 µs high.
 - Console stop bit 1 µs low; controller stop bit 2 µs low.
 - Rise time on GP16 after release should be well under 0.5 µs (R1 × cable C).
-- A real controller answers a few µs after the console's stop bit. The emulator
-  answers ~7 µs after it (4.5 µs gap timeout + IRQ + DMA start). The console
-  allows a device about 62.5 µs to start replying
-  ([n64brew: Joybus Protocol](https://n64brew.dev/wiki/Joybus_Protocol)), so
-  there is ~8x margin. The reply path runs from RAM on core 1, so BLE/radio
-  work on core 0 cannot push it out.
+- The emulator's reply starts ~1.6 µs after the console's stop bit ends
+  (OEM controllers: 1–3 µs). The console allows about 62.5 µs
+  ([n64brew: Joybus Protocol](https://n64brew.dev/wiki/Joybus_Protocol)).
+  If you see ~5 µs or more, the bus core is being held up: check that
+  nothing else runs on core 1.

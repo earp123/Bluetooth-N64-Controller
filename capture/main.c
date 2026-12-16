@@ -1,201 +1,228 @@
-// Capture Pico: polls an original N64 controller over Joybus (host role) and
-// publishes its state over BLE (GATT peripheral, notify on change).
+// Capture firmware: wireless side of the N64 bridge, attached to an OEM
+// controller and running on battery.
 //
-// Wiring: controller data -> GP16 with a 1 kOhm pull-up to 3V3, controller
-// 3V3 and GND from the Pico. See docs/hardware.md.
+//   core 1: controller task, Joybus host (ctrl_task.c / controller.c)
+//   core 0: BTstack peripheral (link.c), battery, power policy, LED, watchdog
+//
+// Two boot modes, selected by a watchdog scratch register:
+//   awake - radio on, streaming to the receiver
+//   sleep - radio off, low clock, controller polled slowly; Start wakes it
+//
+// Board specifics live in boards/<name>.h (see board.h / hal.c).
 
 #include <stdio.h>
 #include <string.h>
 
 #include "btstack.h"
-#include "pico/btstack_cyw43.h"
+#include "hardware/clocks.h"
+#include "hardware/watchdog.h"
 #include "pico/cyw43_arch.h"
 #include "pico/stdlib.h"
 
-#include "bridge.h"              // generated from bridge.gatt
+#include "battery.h"
+#include "board.h"
 #include "bridge_protocol.h"
-#include "joybus.h"
+#include "combo.h"
+#include "ctrl_task.h"
+#include "hal.h"
+#include "link.h"
+#include "power.h"
+#include "version.h"
 
-#define POLL_PERIOD_MS      5    // controller poll rate; the link runs at 7.5 ms
-#define PRESENT_TIMEOUT     4    // polls without a reply before we call it unplugged
+#define TICK_MS              5
+#define POLL_MS_LINKED       2
+#define POLL_MS_UNLINKED     20
+#define POLL_MS_SLEEP        100
+#define BATTERY_PERIOD_MS    5000
+#define STATS_PERIOD_MS      10000
+#define WATCHDOG_MS          1000
+#define CORE1_STALL_MS       500     // no controller transactions for this long => reset
+#define SLEEP_MAGIC          0x534C5050u   // "SLPP" in watchdog scratch[0]
 
-#define STATE_VALUE_HANDLE  ATT_CHARACTERISTIC_8e4a6c91_0b2d_4c5a_9a7e_3f1d2b8c6e54_01_VALUE_HANDLE
-#define STATE_CCC_HANDLE    ATT_CHARACTERISTIC_8e4a6c91_0b2d_4c5a_9a7e_3f1d2b8c6e54_01_CLIENT_CONFIGURATION_HANDLE
-#define RUMBLE_VALUE_HANDLE ATT_CHARACTERISTIC_8e4a6c92_0b2d_4c5a_9a7e_3f1d2b8c6e54_01_VALUE_HANDLE
+// ---- shared helpers ----------------------------------------------------------------
+static battery_t s_batt;
 
-// ---- joybus side (PIO IRQ context writes, BT context reads) -------------------
-static joybus_t bus;
-static volatile uint32_t latest_state;      // n64_state_t.word from the last good poll
-static volatile uint32_t reply_count;       // bumps on every 4-byte reply
-static volatile uint8_t  rumble_cmd;        // last value written to the rumble char
-
-static void on_frame(joybus_t *jb, const joybus_frame_t *f, void *user) {
-    (void)jb; (void)user;
-    uint8_t bytes[JOYBUS_MAX_FRAME_BYTES];
-    int n = joybus_frame_bytes(f, bytes, sizeof(bytes));
-    if (n == 4) {                           // reply to 0x01
-        n64_state_t s;
-        memcpy(s.raw, bytes, 4);
-        latest_state = s.word;
-        reply_count++;
+static uint8_t report_flags(const ctrl_snapshot_t *s) {
+    uint8_t f = 0;
+    if (s->present) f |= BRIDGE_FLAG_CONTROLLER;
+    if (s->pak != PAK_NONE) {
+        f |= BRIDGE_FLAG_PAK;
+        f |= (uint8_t)((s->pak << BRIDGE_FLAG_PAK_TYPE_SHIFT) & BRIDGE_FLAG_PAK_TYPE_MASK);
     }
-    // 3-byte replies (0x00 identity) and anything else are ignored for now
+    if (s_batt.low) f |= BRIDGE_FLAG_LOW_BATTERY;
+    return f;
 }
 
-// ---- BLE side -------------------------------------------------------------------
-static btstack_packet_callback_registration_t hci_event_cb;
-static btstack_timer_source_t poll_timer;
-static hci_con_handle_t con_handle = HCI_CON_HANDLE_INVALID;
-static bool notifications_enabled;
-static n64_state_t sent_state;              // last value pushed to the central
-static uint32_t    seen_reply_count;
-static uint32_t    polls_without_reply;
-static bool        controller_present;
+static void reboot_into(bool sleep) {
+    watchdog_hw->scratch[0] = sleep ? SLEEP_MAGIC : 0;
+    watchdog_reboot(0, 0, 10);
+    while (true) tight_loop_contents();
+}
 
-static const uint8_t adv_data[] = {
-    // flags: LE general discoverable, BR/EDR not supported
-    0x02, BLUETOOTH_DATA_TYPE_FLAGS, 0x06,
-    // complete list of 128-bit service UUIDs (little-endian on air)
-    0x11, BLUETOOTH_DATA_TYPE_COMPLETE_LIST_OF_128_BIT_SERVICE_CLASS_UUIDS,
-    0x54,0x6e,0x8c,0x2b,0x1d,0x3f,0x7e,0x9a,0x5a,0x4c,0x2d,0x0b,0x90,0x6c,0x4a,0x8e,
-};
-static const uint8_t scan_resp_data[] = {
-    0x0B, BLUETOOTH_DATA_TYPE_COMPLETE_LOCAL_NAME, 'N','6','4',' ','B','r','i','d','g','e',
-};
+// ---- sleep mode ---------------------------------------------------------------------------
+static void sleep_mode(void) {
+    set_sys_clock_48mhz();                 // PIO divider is derived from clk_sys at init
+    stdio_init_all();
+    hal_init(false);
+    hal_led(false);
+    printf("capture %d.%d: sleeping (press Start to wake)\n", CAPTURE_FW_MAJOR, CAPTURE_FW_MINOR);
 
-static void poll_timer_handler(btstack_timer_source_t *ts) {
-    // 1. did the last poll answer?
-    uint32_t rc = reply_count;
-    if (rc != seen_reply_count) {
-        seen_reply_count = rc;
-        polls_without_reply = 0;
-        if (!controller_present) {
-            controller_present = true;
-            printf("controller: present\n");
+    hal_power_off();                       // boards with a power latch end here
+
+    ctrl_task_init_local(BOARD_JOYBUS_PIN);
+    battery_init(&s_batt);
+    watchdog_enable(2000, true);
+
+    uint32_t n = 0;
+    while (true) {
+        watchdog_update();
+        ctrl_task_step();
+        ctrl_snapshot_t s;
+        ctrl_task_snapshot(&s);
+
+        if ((n++ % 50) == 0) {             // every ~5 s
+            uint16_t mv = hal_vsys_mv();
+            if (mv) battery_sample(&s_batt, mv);
         }
-    } else if (controller_present && ++polls_without_reply > PRESENT_TIMEOUT) {
-        controller_present = false;
-        latest_state = 0;               // neutral
-        printf("controller: unplugged\n");
+        bool battery_ok = !s_batt.primed || s_batt.mv >= BATTERY_WAKE_MIN_MV;
+        if (s.present && s.state.b.start && battery_ok) {
+            printf("wake\n");
+            reboot_into(false);
+        }
+        sleep_ms(POLL_MS_SLEEP);
+    }
+}
+
+// ---- awake mode ----------------------------------------------------------------------------
+static btstack_timer_source_t s_tick;
+static power_t s_power;
+static combo_t s_combo;
+static uint32_t s_last_state_word;
+static uint32_t s_core1_xfers, s_core1_seen_ms;
+static uint32_t s_next_battery, s_next_stats;
+static int      s_sleep_countdown = -1;    // ticks until reboot into sleep, -1 = not going
+
+static void on_rumble(bool on) {
+    ctrl_task_set_rumble(on);
+}
+
+static void led_update(uint32_t now, const ctrl_snapshot_t *s) {
+    static int led = -1;
+    bool want;
+    if (link_pairing_open())         want = (now % 200) < 100;                  // fast blink
+    else if (!link_connected())      want = (now % 1000) < 60;                  // heartbeat
+    else if (!s->present)            want = (now % 1000) < 500;                 // slow flash
+    else if (s_batt.low)             want = (now % 2000) > 300;                 // dip every 2 s
+    else                             want = true;                               // solid
+    if ((int)want != led) {
+        led = want;
+        hal_led(want);
+    }
+}
+
+static void tick_handler(btstack_timer_source_t *ts) {
+    uint32_t now = btstack_run_loop_get_time_ms();
+    ctrl_snapshot_t s;
+    ctrl_task_snapshot(&s);
+
+    // core 1 must keep making transactions; otherwise let the watchdog bite
+    if (s.xfers != s_core1_xfers) {
+        s_core1_xfers = s.xfers;
+        s_core1_seen_ms = now;
+    }
+    if ((uint32_t)(now - s_core1_seen_ms) < CORE1_STALL_MS) watchdog_update();
+
+    if (s_sleep_countdown >= 0) {          // draining the disconnect before sleeping
+        if (s_sleep_countdown-- == 0) reboot_into(true);
+        goto again;
     }
 
-    // 2. push a change to the central (one notify per connection event)
-    if (con_handle != HCI_CON_HANDLE_INVALID && notifications_enabled) {
-        if (latest_state != sent_state.word) {
-            att_server_request_can_send_now_event(con_handle);
+    bool linked = link_connected();
+    ctrl_task_set_period_ms(linked ? POLL_MS_LINKED : POLL_MS_UNLINKED);
+
+    if ((int32_t)(now - s_next_battery) >= 0) {
+        s_next_battery = now + BATTERY_PERIOD_MS;
+        uint16_t mv = hal_vsys_mv();
+        if (mv) {
+            battery_sample(&s_batt, mv);
+            link_set_battery(s_batt.percent);
         }
     }
 
-    // 3. kick off the next poll
-    if (!joybus_tx_busy(&bus)) {
-        const uint8_t cmd = N64_CMD_POLL;
-        joybus_send(&bus, &cmd, 1, JOYBUS_STOP_AS_HOST);
+    link_set_report(report_flags(&s), s.state.raw, s_batt.primed ? s_batt.percent : 0xFF);
+    link_tick(now);
+
+    if (s.state.word != s_last_state_word) {
+        s_last_state_word = s.state.word;
+        power_note_input(&s_power, now);
+    }
+    if (linked) power_note_link(&s_power, now);
+
+    if (combo_update(&s_combo, s.present && combo_pair_pressed(&s.state), now, COMBO_PAIR_HOLD_MS)) {
+        link_open_pairing_window();
     }
 
-    btstack_run_loop_set_timer(ts, POLL_PERIOD_MS);
+    power_verdict_t v = power_check(&s_power, now, linked, s_batt.critical, hal_external_power());
+    if (v != POWER_STAY_AWAKE && !link_pairing_open()) {
+        static const char *why[] = { "", "no receiver", "idle", "battery critical" };
+        printf("going to sleep: %s\n", why[v]);
+        ctrl_task_set_rumble(false);
+        link_shutdown();
+        hal_led(false);
+        s_sleep_countdown = 40;            // 200 ms for the disconnect to go out
+    }
+
+    if ((int32_t)(now - s_next_stats) >= 0) {
+        s_next_stats = now + STATS_PERIOD_MS;
+        printf("stats: ctrl %s pak %d xfers %lu ok %lu bad %lu crc %lu unplug %lu | link %s%s | vsys %u mV %u%%%s\n",
+               s.present ? "yes" : "no", s.pak,
+               (unsigned long)s.xfers, (unsigned long)s.xfers_ok, (unsigned long)s.xfers_bad,
+               (unsigned long)s.crc_errors, (unsigned long)s.unplug_events,
+               linked ? "up" : "down", link_pairing_open() ? " (pairing)" : "",
+               s_batt.mv, s_batt.percent, hal_external_power() ? " ext" : "");
+    }
+    if (s_sleep_countdown < 0) led_update(now, &s);
+
+again:
+    btstack_run_loop_set_timer(ts, TICK_MS);
     btstack_run_loop_add_timer(ts);
 }
 
-static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
-    (void)channel; (void)size;
-    if (packet_type != HCI_EVENT_PACKET) return;
-
-    switch (hci_event_packet_get_type(packet)) {
-        case BTSTACK_EVENT_STATE:
-            if (btstack_event_state_get_state(packet) != HCI_STATE_WORKING) break;
-            {
-                bd_addr_t null_addr;
-                memset(null_addr, 0, sizeof(null_addr));
-                gap_advertisements_set_params(0x0030, 0x0030, 0, 0, null_addr, 0x07, 0x00);  // 30 ms, undirected
-            }
-            gap_advertisements_set_data(sizeof(adv_data), (uint8_t *)adv_data);
-            gap_scan_response_set_data(sizeof(scan_resp_data), (uint8_t *)scan_resp_data);
-            gap_advertisements_enable(1);
-            printf("advertising as \"%s\"\n", BRIDGE_DEVICE_NAME);
-
-            btstack_run_loop_set_timer_handler(&poll_timer, poll_timer_handler);
-            btstack_run_loop_set_timer(&poll_timer, POLL_PERIOD_MS);
-            btstack_run_loop_add_timer(&poll_timer);
-            break;
-
-        case ATT_EVENT_CONNECTED:
-            con_handle = att_event_connected_get_handle(packet);
-            notifications_enabled = false;
-            sent_state.word = 0xFFFFFFFF;   // force a first notify
-            // ask for the tightest interval; the central usually sets it anyway
-            gap_request_connection_parameter_update(con_handle,
-                BRIDGE_CONN_INTERVAL_MIN, BRIDGE_CONN_INTERVAL_MAX,
-                BRIDGE_CONN_LATENCY, BRIDGE_SUPERVISION_TO);
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
-            printf("central connected\n");
-            break;
-
-        case ATT_EVENT_CAN_SEND_NOW:
-            sent_state.word = latest_state;
-            att_server_notify(con_handle, STATE_VALUE_HANDLE, sent_state.raw, sizeof(sent_state.raw));
-            break;
-
-        case HCI_EVENT_DISCONNECTION_COMPLETE:
-            con_handle = HCI_CON_HANDLE_INVALID;
-            notifications_enabled = false;
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
-            printf("central disconnected\n");
-            break;
-
-        default:
-            break;
-    }
-}
-
-static uint16_t att_read_callback(hci_con_handle_t ch, uint16_t att_handle, uint16_t offset,
-                                  uint8_t *buffer, uint16_t buffer_size) {
-    (void)ch;
-    if (att_handle == STATE_VALUE_HANDLE) {
-        n64_state_t s = { .word = latest_state };
-        return att_read_callback_handle_blob(s.raw, sizeof(s.raw), offset, buffer, buffer_size);
-    }
-    return 0;
-}
-
-static int att_write_callback(hci_con_handle_t ch, uint16_t att_handle, uint16_t transaction_mode,
-                              uint16_t offset, uint8_t *buffer, uint16_t buffer_size) {
-    (void)ch; (void)transaction_mode; (void)offset;
-    if (att_handle == STATE_CCC_HANDLE) {
-        notifications_enabled = little_endian_read_16(buffer, 0) == GATT_CLIENT_CHARACTERISTICS_CONFIGURATION_NOTIFICATION;
-        printf("notifications %s\n", notifications_enabled ? "on" : "off");
-        if (notifications_enabled) sent_state.word = 0xFFFFFFFF;
-        return 0;
-    }
-    if (att_handle == RUMBLE_VALUE_HANDLE && buffer_size >= 1) {
-        rumble_cmd = buffer[0];             // TODO: forward to a rumble pak
-        return 0;
-    }
-    return 0;
-}
-
 int main(void) {
-    stdio_init_all();
+    bool sleep_boot = watchdog_caused_reboot() && watchdog_hw->scratch[0] == SLEEP_MAGIC;
+    watchdog_hw->scratch[0] = 0;
+    if (sleep_boot) sleep_mode();
 
-    if (!joybus_init(&bus, JOYBUS_PIN)) {
-        while (true) { printf("joybus_init failed\n"); sleep_ms(1000); }
-    }
-    joybus_set_rx_callback(&bus, on_frame, NULL);
+    stdio_init_all();
+    printf("capture %d.%d on %s%s\n", CAPTURE_FW_MAJOR, CAPTURE_FW_MINOR, BOARD_NAME,
+           watchdog_enable_caused_reboot() ? " (watchdog reset)" : "");
+
+    ctrl_task_start(BOARD_JOYBUS_PIN);
 
     if (cyw43_arch_init()) {
-        while (true) { printf("cyw43_arch_init failed\n"); sleep_ms(1000); }
+        printf("cyw43_arch_init failed\n");
+        sleep_ms(1000);
+        reboot_into(false);
     }
+    hal_init(true);
 
-    l2cap_init();
-    sm_init();
-    att_server_init(profile_data, att_read_callback, att_write_callback);
+    battery_init(&s_batt);
+    uint16_t mv = hal_vsys_mv();
+    if (mv) battery_sample(&s_batt, mv);
 
-    hci_event_cb.callback = &packet_handler;
-    hci_add_event_handler(&hci_event_cb);
-    att_server_register_packet_handler(packet_handler);
+    link_callbacks_t cb = { .on_rumble = on_rumble };
+    link_init(&cb, s_batt.primed ? s_batt.percent : 100);
+
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    power_init(&s_power, now);
+    s_core1_seen_ms = now;
+
+    watchdog_enable(WATCHDOG_MS * 3, true);   // generous until the radio is up; tick keeps it fed
+    btstack_run_loop_set_timer_handler(&s_tick, tick_handler);
+    btstack_run_loop_set_timer(&s_tick, TICK_MS);
+    btstack_run_loop_add_timer(&s_tick);
 
     hci_power_control(HCI_POWER_ON);
-
-    // BT runs in the background (async context); the poll timer does the rest.
     btstack_run_loop_execute();
     return 0;
 }

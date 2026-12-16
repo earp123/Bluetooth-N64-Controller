@@ -21,6 +21,7 @@
 #define N64_STATUS_PAK_PRESENT  0x01
 #define N64_STATUS_NO_PAK       0x02
 #define N64_STATUS_ADDR_CRC_ERR 0x04   // previous pak command had a bad address checksum
+#define N64_STATUS_PAK_REMOVED  N64_STATUS_ADDR_CRC_ERR // same bit; libraries also read it as "pak changed"
 
 // pak address map (rumble pak)
 #define N64_PAK_PROBE_ADDR      0x8000 // 0x8000-0x8FFF: write 0x80 / read back 0x80 = rumble pak

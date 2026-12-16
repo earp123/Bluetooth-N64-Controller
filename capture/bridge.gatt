@@ -4,9 +4,14 @@ CHARACTERISTIC, GAP_DEVICE_NAME, READ, "N64 Bridge"
 PRIMARY_SERVICE, GATT_SERVICE
 CHARACTERISTIC, GATT_DATABASE_HASH, READ,
 
-// N64 bridge service (UUIDs match common/bridge_protocol.h)
+// N64 bridge service, contract v2 (see common/bridge_protocol.h)
 PRIMARY_SERVICE, 8e4a6c90-0b2d-4c5a-9a7e-3f1d2b8c6e54
-// controller state: 4 bytes, n64_state_t.raw, notified whenever it changes
-CHARACTERISTIC, 8e4a6c91-0b2d-4c5a-9a7e-3f1d2b8c6e54, READ | NOTIFY | DYNAMIC,
-// rumble: 1 byte, written by the emulator side (future)
-CHARACTERISTIC, 8e4a6c92-0b2d-4c5a-9a7e-3f1d2b8c6e54, WRITE_WITHOUT_RESPONSE | DYNAMIC,
+// report: 8 bytes bridge_report_t, notified on change; encrypted (bonded) link only
+CHARACTERISTIC, 8e4a6c91-0b2d-4c5a-9a7e-3f1d2b8c6e54, READ | NOTIFY | DYNAMIC | ENCRYPTION_KEY_SIZE_16,
+// rumble: 1 byte, 0 = off, 1 = on
+CHARACTERISTIC, 8e4a6c92-0b2d-4c5a-9a7e-3f1d2b8c6e54, WRITE_WITHOUT_RESPONSE | DYNAMIC | ENCRYPTION_KEY_SIZE_16,
+// info: 4 bytes bridge_info_t, readable before pairing so a mismatch is caught early
+CHARACTERISTIC, 8e4a6c93-0b2d-4c5a-9a7e-3f1d2b8c6e54, READ | DYNAMIC,
+
+// standard Battery Service: VSYS mapped to a 1S LiPo percentage
+#import <battery_service.gatt>

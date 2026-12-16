@@ -6,12 +6,17 @@ Wireless link for an original Nintendo 64 controller, built from two Pico Ws:
 N64 controller ─Joybus─▶ capture Pico ─BLE (7.5 ms)─▶ emulator Pico ─Joybus─▶ N64 console
 ```
 
-- `lib/joybus/` — a single PIO program that is host, device **and** sniffer
-  on one pin. Reusable for any Joybus device you want to emulate or tap.
-- `capture/` — polls the controller every 5 ms, pushes state changes over a
-  GATT notify characteristic.
-- `emulator/` — answers the console as a controller from a cached state;
-  BLE updates the cache. The console never waits on the radio.
+- `lib/joybus/` — one PIO program that is Joybus host and device on one pin,
+  with count-based framing so replies start ~1.6 µs after the console's stop
+  bit, like a real controller. Plus pak CRCs and an N64 controller /
+  rumble-pak model in pure C. See `docs/engine.md`.
+- `capture/` — controller-side firmware: Joybus host on core 1, bonded BLE
+  peripheral on core 0, rumble pak, battery, sleep. See `docs/capture.md`.
+- `emulator/` — console-side firmware: Joybus device on core 1 (RAM, polled),
+  bonded BLE central on core 0, rumble pak emulation, watchdog.
+  See `docs/emulator.md`.
+- `tests/` — host unit tests (`cmake -S tests -B build-tests && ctest --test-dir build-tests`);
+  `tools/piosim.py` — cycle-level PIO simulator, run after any `.pio` edit.
 - `docs/hardware.md` — wiring (one 1 kΩ resistor, no diode).
 - `docs/engine.md` — how the PIO program works and its timing budget.
 
@@ -33,14 +38,18 @@ USB serial.
 ## Bring-up order
 
 1. **Capture Pico + controller only.** Serial should print `controller:
-   present`; press buttons and confirm nothing complains. A scope on GP16
-   should show a 1-byte poll every 5 ms followed by a 4-byte reply.
-2. **Emulator Pico + console only.** No BLE needed: it answers 0x00/0x01 with
-   a neutral controller. The console should see a controller (start screen
-   reacts to nothing, but no "no controller" message).
-3. **Both powered.** Emulator LED turns on when subscribed; buttons on the real
-   controller reach the console.
+   present (pak status 0x..)`; the `stats:` line every 10 s should show
+   `ok` tracking `polls` and `bad 0`. A scope on GP16 shows a 1-byte command
+   every 20 ms (2 ms once the receiver subscribes) followed by the reply.
+2. **Emulator Pico + console only.** No BLE needed: it answers with a
+   neutral controller. The console should see a controller; the `bus:` line
+   every 5 s shows `replies` tracking `frames` and `aborts` near 0.
+3. **Pair.** First boot of both: the capture board opens its pairing window,
+   the emulator (LED slow blink) pairs with it. LED solid = live; buttons on
+   the real controller reach the console. Re-pair: see `docs/capture.md`;
+   make the emulator forget its board by holding BOOTSEL at power-up for 3 s.
 
 ## Status
 
-v1: buttons + stick, no pak. See `docs/engine.md` for the roadmap items.
+v2: buttons + stick, rumble pak, bonded link, Pico W and Pico 2 W. Not yet:
+memory pak (see `docs/engine.md`). Untested on hardware as of this revision.

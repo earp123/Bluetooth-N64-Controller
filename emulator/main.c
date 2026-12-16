@@ -1,252 +1,193 @@
-// Emulator Pico: looks like an N64 controller to the console (Joybus device
-// role) and takes its button state from the capture Pico over BLE (GATT
-// central, subscribed to the state characteristic).
+// Emulator (console-side) firmware: looks like an N64 controller (with an
+// optional rumble pak) to the console and takes its state from the capture
+// board over BLE.
 //
-// The console's command is answered from a cached state inside the PIO IRQ, so
-// BLE latency never sits in the Joybus timing path. The Joybus side runs on
-// core 1 from RAM; BTstack + the CYW43 driver own core 0. Nothing core 0 does
-// (radio IRQs, critical sections, flash writes aside) can delay a reply.
+//   core 1: Joybus device loop, from RAM, nothing else. Answers every console
+//           command from the controller model ~1.5 us after the stop bit.
+//   core 0: BTstack + CYW43 (link.c), status LED, watchdog, stats.
 //
-// Wiring: console data -> GP16, console GND -> GND. The console supplies the
-// pull-up. Power from USB, or from the console's 3V3 into VSYS through a
-// Schottky diode (never straight into the Pico's 3V3 pin). See docs/hardware.md.
+// The console sees a neutral controller from power-up, before and between
+// BLE links, so it never reports "no controller".
+//
+// Wiring: console DATA -> BOARD_JOYBUS_PIN, GND -> GND, console 3V3 -> VSYS
+// through a Schottky diode (or USB power). See docs/hardware.md.
 
 #include <stdio.h>
 #include <string.h>
 
 #include "btstack.h"
+#include "hardware/watchdog.h"
 #include "pico/btstack_cyw43.h"
 #include "pico/cyw43_arch.h"
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
 
+#include "board.h"
 #include "bridge_protocol.h"
 #include "joybus.h"
+#include "link.h"
+#include "report.h"
+#include "version.h"
 
-// ---- joybus side (PIO IRQ context) -------------------------------------------
-static joybus_t bus;
-static volatile uint32_t cached_state;              // n64_state_t.word, written by BLE
-static uint8_t identity[3] = { N64_ID_HI, N64_ID_LO, N64_STATUS_NO_PAK };   // non-const: RAM, not XIP
-static volatile uint32_t polls_answered, cmds_info, cmds_unknown, tx_refused;
+#define WATCHDOG_MS        2000
+#define TICK_MS            4      // rumble forwarding + watchdog + LED
+#define STATS_PERIOD_MS    5000
+#define FORGET_HOLD_MS     3000
 
-static void __not_in_flash_func(on_frame)(joybus_t *jb, const joybus_frame_t *f, void *user) {
-    (void)user;
-    uint8_t bytes[JOYBUS_MAX_FRAME_BYTES];
-    int n = joybus_frame_bytes(f, bytes, sizeof(bytes));
-    if (n < 1) return;
+// ---- shared between cores -----------------------------------------------------------
+static joybus_t          s_bus;          // core 1 only
+static n64_controller_t  s_ctrl;         // state/pak written by core 0, read by core 1
+static report_rx_t       s_rx;           // core 0 only
+static volatile uint32_t s_core1_beat;   // core 1 liveness
+static volatile bool     s_rumble;       // core 1 -> core 0
 
-    switch (bytes[0]) {
-        case N64_CMD_POLL: {
-            n64_state_t s = { .word = cached_state };
-            if (joybus_send(jb, s.raw, sizeof(s.raw), JOYBUS_STOP_AS_DEVICE)) polls_answered++;
-            else tx_refused++;
-            break;
-        }
-        case N64_CMD_INFO:
-        case N64_CMD_RESET:
-            if (joybus_send(jb, identity, sizeof(identity), JOYBUS_STOP_AS_DEVICE)) cmds_info++;
-            else tx_refused++;
-            break;
-        default:
-            // 0x02 / 0x03 pak access: we report "no pak", so these should not come
-            cmds_unknown++;
-            break;
+// ---- core 1: the bus ----------------------------------------------------------------------
+#define CORE1_READY 0x4a42u   // "JB"
+#define CORE1_FAIL  0xdeadu
+
+static void __not_in_flash_func(on_rumble)(n64_controller_t *c, bool on, void *user) {
+    (void)c; (void)user;
+    s_rumble = on;
+}
+
+static void __no_inline_not_in_flash_func(bus_loop)(const joybus_device_ops_t *ops) {
+    while (true) {
+        joybus_device_service(&s_bus, ops);
+        s_core1_beat++;
     }
 }
 
-// ---- BLE central ------------------------------------------------------------
-static const uint8_t service_uuid[16] = { BRIDGE_UUID_SERVICE };
-static const uint8_t state_uuid[16]   = { BRIDGE_UUID_STATE };
-
-static btstack_packet_callback_registration_t hci_event_cb;
-static gatt_client_notification_t notification_listener;
-static hci_con_handle_t con_handle = HCI_CON_HANDLE_INVALID;
-static gatt_client_service_t        bridge_service;
-static gatt_client_characteristic_t state_char;
-static enum { DISC_SERVICE, DISC_CHAR, DISC_SUBSCRIBE, DISC_READ, DISC_DONE } disc_state;
-static bool service_found, char_found, connecting;
-
-static btstack_timer_source_t connect_timer, stats_timer;
-#define CONNECT_TIMEOUT_MS  3000    // capture board vanished mid-connect: give up and rescan
-#define STATS_PERIOD_MS     2000
-
-static void start_scan(void) {
-    printf("scanning for \"%s\"\n", BRIDGE_DEVICE_NAME);
-    gap_set_scan_parameters(0 /*passive*/, 0x0030, 0x0030);
-    gap_start_scan();
+static void core1_main(void) {
+    // BTstack persists bonds with flash_safe_execute(), which parks this core
+    // for the duration; without this it would refuse the write.
+    multicore_lockout_victim_init();
+    joybus_config_t cfg = { .pin = BOARD_JOYBUS_PIN };
+    bool ok = joybus_init(&s_bus, &cfg);
+    multicore_fifo_push_blocking(ok ? CORE1_READY : CORE1_FAIL);
+    if (!ok) while (true) __wfi();
+    joybus_device_ops_t ops = joybus_n64_controller_ops(&s_ctrl);
+    bus_loop(&ops);
 }
 
-static void handle_gatt_client_event(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
-    (void)packet_type; (void)channel; (void)size;
-    switch (hci_event_packet_get_type(packet)) {
-        case GATT_EVENT_SERVICE_QUERY_RESULT:
-            gatt_event_service_query_result_get_service(packet, &bridge_service);
-            service_found = true;
-            break;
+// ---- status LED ------------------------------------------------------------------------------
+static void led(bool on) {
+#if defined(BOARD_LED_CYW43)
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
+#elif defined(BOARD_LED_GPIO)
+#ifdef BOARD_LED_ACTIVE_LOW
+    on = !on;
+#endif
+    gpio_put(BOARD_LED_GPIO, on);
+#else
+    (void)on;
+#endif
+}
 
-        case GATT_EVENT_CHARACTERISTIC_QUERY_RESULT:
-            gatt_event_characteristic_query_result_get_characteristic(packet, &state_char);
-            char_found = true;
-            break;
-
-        case GATT_EVENT_QUERY_COMPLETE:
-            if (gatt_event_query_complete_get_att_status(packet) != ATT_ERROR_SUCCESS) {
-                printf("gatt query failed: 0x%02x\n", gatt_event_query_complete_get_att_status(packet));
-                gap_disconnect(con_handle);
-                break;
-            }
-            switch (disc_state) {
-                case DISC_SERVICE:
-                    if (!service_found) { printf("no bridge service\n"); gap_disconnect(con_handle); break; }
-                    disc_state = DISC_CHAR;
-                    gatt_client_discover_characteristics_for_service_by_uuid128(
-                        handle_gatt_client_event, con_handle, &bridge_service, state_uuid);
-                    break;
-                case DISC_CHAR:
-                    if (!char_found) { printf("no state characteristic\n"); gap_disconnect(con_handle); break; }
-                    disc_state = DISC_SUBSCRIBE;
-                    gatt_client_listen_for_characteristic_value_updates(
-                        &notification_listener, handle_gatt_client_event, con_handle, &state_char);
-                    gatt_client_write_client_characteristic_configuration(
-                        handle_gatt_client_event, con_handle, &state_char,
-                        GATT_CLIENT_CHARACTERISTICS_CONFIGURATION_NOTIFICATION);
-                    break;
-                case DISC_SUBSCRIBE:
-                    // notifications only carry changes: fetch whatever is held right now
-                    disc_state = DISC_READ;
-                    gatt_client_read_value_of_characteristic(handle_gatt_client_event, con_handle, &state_char);
-                    break;
-                case DISC_READ:
-                    disc_state = DISC_DONE;
-                    printf("subscribed; bridge live\n");
-                    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 1);
-                    break;
-                default:
-                    break;
-            }
-            break;
-
-        case GATT_EVENT_CHARACTERISTIC_VALUE_QUERY_RESULT:
-            if (gatt_event_characteristic_value_query_result_get_value_length(packet) == 4) {
-                n64_state_t s;
-                memcpy(s.raw, gatt_event_characteristic_value_query_result_get_value(packet), 4);
-                cached_state = s.word;
-            }
-            break;
-
-        case GATT_EVENT_NOTIFICATION: {
-            const uint8_t *v = gatt_event_notification_get_value(packet);
-            if (gatt_event_notification_get_value_length(packet) == 4) {
-                n64_state_t s;
-                memcpy(s.raw, v, 4);
-                cached_state = s.word;      // single 32-bit store: atomic vs the PIO IRQ
-            }
-            break;
-        }
-
-        default:
-            break;
+// off = scanning with a bond, slow blink = waiting to pair, fast blink =
+// connecting, solid = live
+static void led_update(uint32_t now_ms) {
+    switch (link_state()) {
+        case LINK_LIVE:       led(true); break;
+        case LINK_CONNECTING: led((now_ms / 100) & 1); break;
+        case LINK_SCANNING:   led(link_has_bond() ? false : ((now_ms / 500) & 1)); break;
     }
 }
 
-static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
-    (void)channel; (void)size;
-    if (packet_type != HCI_EVENT_PACKET) return;
+// ---- forget-bond button --------------------------------------------------------------------
+#if defined(BOARD_FORGET_BOOTSEL)
+#include "hardware/gpio.h"
+#include "hardware/structs/ioqspi.h"
+#include "hardware/structs/sio.h"
+#include "hardware/sync.h"
+// Reads BOOTSEL by briefly floating the flash chip-select. Must run from RAM
+// with interrupts off; only called at boot, before core 1 starts.
+static bool __no_inline_not_in_flash_func(bootsel_pressed)(void) {
+    const uint CS_PIN_INDEX = 1;
+    uint32_t flags = save_and_disable_interrupts();
+    hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
+                    GPIO_OVERRIDE_LOW << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
+    for (volatile int i = 0; i < 1000; ++i) ;
+#if PICO_RP2040
+    bool pressed = !(sio_hw->gpio_hi_in & (1u << CS_PIN_INDEX));
+#else
+    bool pressed = !(sio_hw->gpio_hi_in & SIO_GPIO_HI_IN_QSPI_CSN_BITS);
+#endif
+    hw_write_masked(&ioqspi_hw->io[CS_PIN_INDEX].ctrl,
+                    GPIO_OVERRIDE_NORMAL << IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_LSB,
+                    IO_QSPI_GPIO_QSPI_SS_CTRL_OEOVER_BITS);
+    restore_interrupts(flags);
+    return pressed;
+}
+static bool forget_button(void) { return bootsel_pressed(); }
+#elif defined(BOARD_FORGET_GPIO)
+static bool forget_button(void) {
+    gpio_init(BOARD_FORGET_GPIO);
+    gpio_pull_up(BOARD_FORGET_GPIO);
+    sleep_us(10);
+    return !gpio_get(BOARD_FORGET_GPIO);
+}
+#else
+static bool forget_button(void) { return false; }
+#endif
 
-    switch (hci_event_packet_get_type(packet)) {
-        case BTSTACK_EVENT_STATE:
-            if (btstack_event_state_get_state(packet) != HCI_STATE_WORKING) break;
-            // every connection we initiate uses the minimum interval
-            gap_set_connection_parameters(0x0060, 0x0030,
-                BRIDGE_CONN_INTERVAL_MIN, BRIDGE_CONN_INTERVAL_MAX,
-                BRIDGE_CONN_LATENCY, BRIDGE_SUPERVISION_TO, 0, 0);
-            start_scan();
-            break;
-
-        case GAP_EVENT_ADVERTISING_REPORT: {
-            if (connecting) break;          // reports still queued after gap_stop_scan()
-            uint8_t len = gap_event_advertising_report_get_data_length(packet);
-            const uint8_t *data = gap_event_advertising_report_get_data(packet);
-            if (!ad_data_contains_uuid128(len, (uint8_t *)data, (uint8_t *)service_uuid)) break;
-            bd_addr_t addr;
-            gap_event_advertising_report_get_address(packet, addr);
-            bd_addr_type_t addr_type = gap_event_advertising_report_get_address_type(packet);
-            printf("found bridge at %s, connecting\n", bd_addr_to_str(addr));
-            gap_stop_scan();
-            connecting = true;
-            gap_connect(addr, addr_type);
-            btstack_run_loop_set_timer(&connect_timer, CONNECT_TIMEOUT_MS);
-            btstack_run_loop_add_timer(&connect_timer);
-            break;
-        }
-
-        case HCI_EVENT_META_GAP:
-            if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE) break;
-            btstack_run_loop_remove_timer(&connect_timer);
-            connecting = false;
-            if (gap_subevent_le_connection_complete_get_status(packet) != ERROR_CODE_SUCCESS) {
-                printf("connect failed: 0x%02x\n", gap_subevent_le_connection_complete_get_status(packet));
-                start_scan();
-                break;
-            }
-            con_handle = gap_subevent_le_connection_complete_get_connection_handle(packet);
-            printf("connected, interval %u x 1.25 ms\n",
-                   gap_subevent_le_connection_complete_get_conn_interval(packet));
-            service_found = char_found = false;
-            disc_state = DISC_SERVICE;
-            gatt_client_discover_primary_services_by_uuid128(handle_gatt_client_event, con_handle, service_uuid);
-            break;
-
-        case HCI_EVENT_DISCONNECTION_COMPLETE:
-            printf("disconnected\n");
-            if (disc_state >= DISC_SUBSCRIBE) {
-                gatt_client_stop_listening_for_characteristic_value_updates(&notification_listener);
-            }
-            disc_state = DISC_SERVICE;
-            con_handle = HCI_CON_HANDLE_INVALID;
-            cached_state = 0;               // neutral: nothing pressed, stick centred
-            cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
-            start_scan();
-            break;
-
-        default:
-            break;
+// True if the button is held for FORGET_HOLD_MS right after power-up.
+static bool forget_requested(void) {
+    if (!forget_button()) return false;
+    uint32_t t0 = to_ms_since_boot(get_absolute_time());
+    while (to_ms_since_boot(get_absolute_time()) - t0 < FORGET_HOLD_MS) {
+        if (!forget_button()) return false;
+        sleep_ms(20);
     }
+    return true;
 }
 
-static void connect_timeout(btstack_timer_source_t *ts) {
-    (void)ts;
-    printf("connect timed out\n");
-    gap_connect_cancel();           // completes with an error status -> start_scan()
+// ---- BLE glue ---------------------------------------------------------------------------------
+static void on_report(const uint8_t *value, size_t len) {
+    if (!report_apply(&s_rx, &s_ctrl, value, len)) printf("bad report (%u bytes)\n", (unsigned)len);
 }
 
-static void print_stats(btstack_timer_source_t *ts) {
-    printf("joybus: %lu polls, %lu info, %lu unknown, %lu refused, %lu bad frames%s\n",
-           (unsigned long)polls_answered, (unsigned long)cmds_info, (unsigned long)cmds_unknown,
-           (unsigned long)tx_refused, (unsigned long)bus.stats_overflow,
-           disc_state == DISC_DONE ? "" : "  [no link: neutral]");
+static void on_link_state(link_state_t st) {
+    if (st != LINK_LIVE) report_neutral(&s_rx, &s_ctrl);
+}
+
+// ---- periodic --------------------------------------------------------------------------------
+static btstack_timer_source_t s_tick, s_stats;
+static uint32_t s_last_beat;
+
+static void tick(btstack_timer_source_t *ts) {
+    uint32_t now = btstack_run_loop_get_time_ms();
+    // feed the watchdog only while the bus core is still turning
+    uint32_t beat = s_core1_beat;
+    if (beat != s_last_beat) watchdog_update();
+    s_last_beat = beat;
+
+    link_set_rumble(s_rumble);
+    led_update(now);
+    btstack_run_loop_set_timer(ts, TICK_MS);
+    btstack_run_loop_add_timer(ts);
+}
+
+static void stats(btstack_timer_source_t *ts) {
+    const joybus_stats_t *b = &s_bus.stats;
+    printf("bus: %lu frames, %lu replies, %lu aborts, %lu unknown | ctrl: %lu poll %lu info %lu rd %lu wr"
+           " | ble: %lu reports, %lu gaps | %s\n",
+           (unsigned long)b->frames, (unsigned long)b->replies, (unsigned long)b->aborts, (unsigned long)b->unknown,
+           (unsigned long)s_ctrl.n_poll, (unsigned long)s_ctrl.n_info, (unsigned long)s_ctrl.n_read,
+           (unsigned long)s_ctrl.n_write, (unsigned long)s_rx.reports, (unsigned long)s_rx.seq_gaps,
+           link_state() == LINK_LIVE ? "live" : "no link (neutral)");
     btstack_run_loop_set_timer(ts, STATS_PERIOD_MS);
     btstack_run_loop_add_timer(ts);
 }
 
-// ---- core 1: Joybus device ---------------------------------------------------
-#define CORE1_READY 0x4a42u     // "JB"
-#define CORE1_FAIL  0xdeadu
-
-static void core1_main(void) {
-    // BTstack writes its TLV store with flash_safe_execute(), which pauses this
-    // core; without this it would refuse (or crash) while we run from XIP.
-    multicore_lockout_victim_init();
-    bool ok = joybus_init(&bus, JOYBUS_PIN);   // PIO IRQ is enabled on this core
-    if (ok) joybus_set_rx_callback(&bus, on_frame, NULL);
-    multicore_fifo_push_blocking(ok ? CORE1_READY : CORE1_FAIL);
-    while (true) __wfi();
-}
-
 int main(void) {
     stdio_init_all();
+    bool forget = forget_requested();          // before core 1: BOOTSEL read floats the flash
 
-    // console sees a neutral controller from here on, BLE or not
+    n64_controller_init(&s_ctrl);              // neutral, no pak
+    s_ctrl.rumble_cb = on_rumble;
+    report_rx_init(&s_rx);
+
     multicore_launch_core1(core1_main);
     if (multicore_fifo_pop_blocking() != CORE1_READY) {
         while (true) { printf("joybus_init failed\n"); sleep_ms(1000); }
@@ -255,21 +196,26 @@ int main(void) {
     if (cyw43_arch_init()) {
         while (true) { printf("cyw43_arch_init failed\n"); sleep_ms(1000); }
     }
+#if defined(BOARD_LED_GPIO)
+    gpio_init(BOARD_LED_GPIO);
+    gpio_set_dir(BOARD_LED_GPIO, GPIO_OUT);
+#endif
+    printf("n64 bridge emulator %d.%d (%s)%s\n", EMULATOR_FW_MAJOR, EMULATOR_FW_MINOR, BOARD_NAME,
+           watchdog_caused_reboot() ? " [watchdog reset]" : "");
 
-    l2cap_init();
-    sm_init();
-    gatt_client_init();
+    link_callbacks_t cb = { .on_report = on_report, .on_state = on_link_state };
+    link_init(&cb);
+    if (forget) link_forget_bonds();
 
-    hci_event_cb.callback = &packet_handler;
-    hci_add_event_handler(&hci_event_cb);
+    btstack_run_loop_set_timer_handler(&s_tick, tick);
+    btstack_run_loop_set_timer(&s_tick, TICK_MS);
+    btstack_run_loop_add_timer(&s_tick);
+    btstack_run_loop_set_timer_handler(&s_stats, stats);
+    btstack_run_loop_set_timer(&s_stats, STATS_PERIOD_MS);
+    btstack_run_loop_add_timer(&s_stats);
 
-    btstack_run_loop_set_timer_handler(&connect_timer, connect_timeout);
-    btstack_run_loop_set_timer_handler(&stats_timer, print_stats);
-    btstack_run_loop_set_timer(&stats_timer, STATS_PERIOD_MS);
-    btstack_run_loop_add_timer(&stats_timer);
-
-    hci_power_control(HCI_POWER_ON);
-
+    watchdog_enable(WATCHDOG_MS, true);
+    link_start();
     btstack_run_loop_execute();
     return 0;
 }

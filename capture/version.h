@@ -1,0 +1,5 @@
+#ifndef CAPTURE_VERSION_H
+#define CAPTURE_VERSION_H
+#define CAPTURE_FW_MAJOR 2
+#define CAPTURE_FW_MINOR 0
+#endif

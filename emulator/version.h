@@ -1,0 +1,5 @@
+#ifndef EMULATOR_VERSION_H
+#define EMULATOR_VERSION_H
+#define EMULATOR_FW_MAJOR 2
+#define EMULATOR_FW_MINOR 0
+#endif

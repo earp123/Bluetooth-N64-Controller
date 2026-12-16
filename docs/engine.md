@@ -1,93 +1,106 @@
-# The Joybus PIO engine
-
-`lib/joybus/joybus.pio` is one 31-instruction program that does both
-directions on one pin, in one state machine. Roles are not configured — they
-fall out of who talks first:
-
-| Role    | What the CPU does                                             |
-|---------|---------------------------------------------------------------|
-| host    | `joybus_send(cmd)`, reply arrives in the RX callback           |
-| device  | wait for a command in the RX callback, `joybus_send(reply)`    |
-| sniffer | never send; every frame on the wire hits the RX callback       |
-
-Clock: 8 PIO cycles per µs (sys 125 MHz ÷ 15.625). The divider is computed
-from `clock_get_hz(clk_sys)` at init, so it survives a different system clock.
-
-## State machine
+# The Joybus engine (`lib/joybus`)
 
 ```
-idle ──(TX FIFO has a header)──▶ tx: header → bits → stop bit → idle
-  │
-  └──(line goes low)──▶ rx: sample bit 2 µs after each falling edge,
-                            4.5 µs with no edge = end of frame → IRQ → idle
+lib/joybus/
+  joybus.pio      one 32-instruction PIO program: TX + RX, host + device
+  joybus.c/.h     init, host transfers, device service loop (RAM, polled)
+  joybus_crc.c/.h pak address checksum + data CRC        (pure C, host-tested)
+  joybus_n64.c/.h N64 commands, state layout, controller
+                  + rumble-pak device model              (pure C, host-tested)
 ```
 
-**Idle loop (4 cycles).** `pull noblock` loads the header if the CPU queued
-one, otherwise copies X into the OSR. X is kept at `0xFFFFFFFF` by every exit
-path (`jmp x--` falling through), so `mov y, !osr` yields 0 exactly when
-there was nothing to send. The same loop watches the pin with `jmp pin`.
+## Why count-based RX
 
-**TX is branch-free.** Every Joybus bit is: 1 µs low, then 2 µs at the bit's
-value, then 1 µs high. So the SM does `set pindirs,1` / `out pindirs,1` /
-`set pindirs,0` with fixed delays and the CPU pre-inverts the payload
-(pindirs 1 = drive low). The stop bit's low time is a loop count carried in a
-trailer word, so one program serves both the 1 µs console stop and the 2 µs
-controller stop.
+The first engine detected the end of a frame with a 4.5 µs no-edge timeout and
+then raised an interrupt, so a reply started ~7 µs after the console's stop
+bit. It worked, but it is not what a controller does (1–3 µs), and it tied
+the reply to interrupt latency on a core that also runs the radio.
 
-**RX samples pulse width.** On a falling edge the SM waits 2 µs and shifts
-in the pin state: still low → 0, back high → 1. Then it waits for the line to
-go high and polls for the next falling edge in a 2-cycle loop with an 18-loop
-(4.5 µs) timeout. Timeout = frame over.
+The new program never waits for silence. It receives the **first byte**,
+then blocks on the TX FIFO for one word from the CPU: **how many bits follow
+(stop bit included), minus one**. The CPU knows that from the first byte
+(device: the command's length; host: the reply it asked for). The SM counts
+exactly that many bits and is done, so:
 
-**Exact bit counts.** Autopush pushes a word every 8 bits. At end of frame the
-SM shifts in a `1` marker and then pads zeros one at a time until the push
-fires (it watches the ISR read back as 0). The last word is therefore
-`[k data bits][1][7-k zeros]` and the CPU recovers `k` from the lowest set
-bit. Stop bits are delivered like data; `joybus_frame_bytes()` strips a single
-trailing stop bit, `joybus_bits_extract()` handles merged sniffer frames.
+- a device reply starts **~1.6 µs** after the console's stop bit ends
+  (`push [8]` sets the turnaround), the same as an OEM controller;
+- a host knows a reply is complete the moment its stop bit is sampled.
 
-## CPU side
+The catch is the deadline: the count must arrive before the next falling
+edge, **~1.9 µs** after the first byte is pushed (simulated margin). So the
+bus runs from a **dedicated core in a polling loop with all code in RAM**,
+not from an interrupt. Both firmwares put it on core 1; BTstack and the CYW43
+driver stay on core 0.
 
-- **TX** is one DMA burst per frame (`header, ~byte…, trailer`), paced by the
-  TX FIFO DREQ. `joybus_send()` returns immediately; frames up to 40 bytes.
-- **RX** is drained by the PIO IRQ (highest priority) on both *RX FIFO not
-  empty* and the SM's *frame complete* flag (`irq 0 rel`, one flag per SM).
-  The callback runs in that IRQ with the finished frame.
-- A second instance on the same PIO block reuses the loaded program (e.g. a
-  host SM on one pin and a sniffer SM on another). The program takes 31 of 32
-  slots, so the CYW43 SPI driver lands on the other PIO block; init order
-  does not matter.
+## Wire format
 
-## Timing budget (device role)
+8 PIO cycles per µs. Every bit is 1 µs low, 2 µs at the bit's value, 1 µs
+high, so TX is branch-free: `set pindirs 1` / `out pindirs 1` / `set pindirs 0`
+with the payload pre-inverted by the CPU (pindir 1 = drive low). The output
+latch is held low forever, so the pin is open-drain and needs no diode.
+
+| FIFO | word | content |
+|---|---|---|
+| TX | header | `(nbits - 1) << 16 \| stop_loops` (stop low = 2 + loops cycles) |
+| TX | data | 32 payload bits, MSB first, inverted |
+| TX | count | (mid-RX) bits still to come incl. stop, minus one |
+| RX | byte | autopush every 8 bits, byte in bits [7:0] |
+| RX | last | explicit push of the partial byte (holds the stop bit) |
+
+RX samples each bit ~1.9 µs after its falling edge. **8 µs without an edge
+mid-frame aborts** the frame: the SM sets IRQ flag `0 rel` *then* pushes the
+partial byte, so a CPU that reads a word and then sees the flag knows to
+discard it. That covers runts and glitches, truncated frames and unknown
+commands (the device sends a count of 0xFFFF and lets the abort end it).
+
+The idle loop watches the TX FIFO (`mov y, status`) and the pin together, so
+"send" and "a frame starts" need no mode switch.
+
+## C API
+
+```c
+joybus_config_t cfg = { .pin = 16 };          // .pio = NULL picks a block with room
+joybus_init(&bus, &cfg);                      // call on the bus core
+
+// host (capture side)
+joybus_result_t r = joybus_host_xfer(&bus, cmd, 1, reply, 4, 100 /*us*/);
+// JOYBUS_OK / NO_REPLY / SHORT / LONG
+
+// device (emulator side)
+joybus_device_ops_t ops = joybus_n64_controller_ops(&ctrl);
+for (;;) joybus_device_service(&bus, &ops);
+```
+
+Per-port counters live in `bus.stats`. Several ports can share one PIO block
+(program loaded once, one SM each), so a 4-port adapter is four `joybus_t`.
+
+## Timing budget, device
 
 ```
-console stop bit ends ─┬─ 4.5 µs gap timeout
-                       ├─ ~1 µs IRQ entry + FIFO drain + decode
-                       ├─ ~1 µs DMA start, SM picks up header (≤ 0.5 µs)
-                       └─ first reply bit at roughly +7 µs
+console stop bit falls ──┬─ 1.9 us  stop bit sampled, last word pushed
+                         ├─ ~0.3 us CPU: handler fills the reply, queues it
+                         ├─ 1.0 us  push [8] turnaround
+                         └─ first reply bit ≈ 1.6 us after the stop bit ends
 ```
 
-A real controller answers in ~2–3 µs. The console gives a device about
-62.5 µs to start its reply (n64brew Joybus Protocol page), so ~7 µs has a wide
-margin; if a game turns out to be
-picky, shorten `set x, 17` in the RX gap loop (each count is 0.25 µs, keep
-≥ 1 µs margin above the 3 µs high phase of a "1" bit).
+Pak reads/writes add the data CRC (~10 µs from RAM) before the reply; still
+far inside the console's ~62.5 µs window.
 
-## What v1 does not do
+## Regression checks
 
-- **Pak support.** The emulator reports "no pak" (0x02). A 0x02 read must be
-  answered in µs, so a memory pak would have to live on the emulator Pico;
-  rumble would go the other way as an async BLE write (characteristic exists,
-  unused).
-- **Bus-level validation of unknown commands.** Anything other than
-  0x00/0x01/0xFF is counted and ignored.
+- `tools/piosim.py` — cycle-level model of the PIO subset the program uses.
+  Checks TX timing, device decode of 1/3/35-byte commands, reply turnaround,
+  CPU latency margin, ±0.25 µs console jitter, runts, truncated and unknown
+  frames, host transfers incl. a slow pull-up:
+  `python3 tools/piosim.py build/lib/joybus/joybus.pio.h`
+- `tests/joybus` — CRCs (with known vectors) and the controller/rumble-pak
+  model, on the host: `cmake -S tests -B build-tests && ctest --test-dir build-tests`
 
-## Regression check
+## Not supported (by design)
 
-`tools/piosim.py` is a small cycle-level simulator of the PIO subset the
-program uses. It asserts the exact bit timings, stop-bit lengths, RX bit
-counts and the merged-frame decode against the assembled `joybus.pio.h`:
-
-```sh
-python3 tools/piosim.py build/lib/joybus/joybus.pio.h
-```
+- **Sniffing** a live console↔controller link: the count must come from the
+  CPU, which a passive tap can't provide in time for the reply. Use a logic
+  analyser.
+- **Memory pak emulation**: the model reports a memory pak as "no pak". The
+  32 KB would fit in RAM; persisting it to flash without stalling the bus core
+  is the open design question.
