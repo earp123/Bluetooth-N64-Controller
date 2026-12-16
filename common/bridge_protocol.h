@@ -1,0 +1,71 @@
+// Shared between the two Picos: N64 wire protocol constants and the BLE
+// contract the capture side publishes / the emulator side consumes.
+#ifndef BRIDGE_PROTOCOL_H
+#define BRIDGE_PROTOCOL_H
+
+#include <stdint.h>
+
+// ---- pins -------------------------------------------------------------------
+#define JOYBUS_PIN              16     // GP16: the data line on both boards
+
+// ---- N64 commands -------------------------------------------------------------
+#define N64_CMD_INFO            0x00
+#define N64_CMD_POLL            0x01
+#define N64_CMD_READ_PAK        0x02
+#define N64_CMD_WRITE_PAK       0x03
+#define N64_CMD_RESET           0xFF
+
+// 0x00 / 0xFF reply: 0x05 0x00 <status>
+#define N64_ID_HI               0x05
+#define N64_ID_LO               0x00
+#define N64_STATUS_PAK_PRESENT  0x01
+#define N64_STATUS_NO_PAK       0x02
+#define N64_STATUS_PAK_REMOVED  0x04   // "pak was pulled since last poll" latch
+
+// ---- 0x01 poll reply, 4 bytes -----------------------------------------------
+typedef union {
+    uint8_t  raw[4];
+    uint32_t word;
+    struct {
+        // byte 0
+        uint8_t dpad_right : 1;
+        uint8_t dpad_left  : 1;
+        uint8_t dpad_down  : 1;
+        uint8_t dpad_up    : 1;
+        uint8_t start      : 1;
+        uint8_t z          : 1;
+        uint8_t b          : 1;
+        uint8_t a          : 1;
+        // byte 1
+        uint8_t c_right    : 1;
+        uint8_t c_left     : 1;
+        uint8_t c_down     : 1;
+        uint8_t c_up       : 1;
+        uint8_t r          : 1;
+        uint8_t l          : 1;
+        uint8_t reserved   : 1;
+        uint8_t reset      : 1;      // L+R+Start pressed
+        // bytes 2, 3
+        int8_t  stick_x;
+        int8_t  stick_y;
+    } b;
+} n64_state_t;
+
+// ---- BLE -------------------------------------------------------------------------
+// Capture Pico = GATT server (peripheral). Emulator Pico = GATT client (central).
+//   service  8e4a6c90-...   N64 bridge
+//   state    8e4a6c91-...   READ | NOTIFY, 4 bytes: n64_state_t.raw, notified on change
+//   rumble   8e4a6c92-...   WRITE_WITHOUT_RESPONSE, 1 byte: 0 = off, 1 = on (future)
+#define BRIDGE_UUID_SERVICE  0x8e,0x4a,0x6c,0x90,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
+#define BRIDGE_UUID_STATE    0x8e,0x4a,0x6c,0x91,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
+#define BRIDGE_UUID_RUMBLE   0x8e,0x4a,0x6c,0x92,0x0b,0x2d,0x4c,0x5a,0x9a,0x7e,0x3f,0x1d,0x2b,0x8c,0x6e,0x54
+
+#define BRIDGE_DEVICE_NAME   "N64 Bridge"
+
+// Connection interval, units of 1.25 ms. 6 = 7.5 ms, the BLE minimum.
+#define BRIDGE_CONN_INTERVAL_MIN  6
+#define BRIDGE_CONN_INTERVAL_MAX  6
+#define BRIDGE_CONN_LATENCY       0
+#define BRIDGE_SUPERVISION_TO     100    // units of 10 ms -> 1 s
+
+#endif

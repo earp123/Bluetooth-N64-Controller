@@ -1,7 +1,46 @@
-# Joybus Driver and Wireless application
-This projects seeks to add wireless capability to origianl Nintendo 64 consoles by way of emulating the Joybus protocol.
-https://n64brew.dev/wiki/Joybus_Protocol
+# n64-ble-bridge
 
-Included in this repository is a proof of conecpt application that uses the NXP chip on board the Teensy 4 to measure and bit bang the high frequency pulse widths used to encode the controller response. The prototype also used a pair of Adafruit BLE boards to transmit and reeceieve the joybus data.
+Wireless link for an original Nintendo 64 controller, built from two Pico Ws:
 
-From this, I sought a smaller BOM and a tighter hardware interface and thus arrived at the Pico W. The PIO modules supported by the RP2040 make for a perfect solution to bit bang Joybus data with an on board wireless chip. 
+```
+N64 controller ─Joybus─▶ capture Pico ─BLE (7.5 ms)─▶ emulator Pico ─Joybus─▶ N64 console
+```
+
+- `lib/joybus/` — a single PIO program that is host, device **and** sniffer
+  on one pin. Reusable for any Joybus device you want to emulate or tap.
+- `capture/` — polls the controller every 5 ms, pushes state changes over a
+  GATT notify characteristic.
+- `emulator/` — answers the console as a controller from a cached state;
+  BLE updates the cache. The console never waits on the radio.
+- `docs/hardware.md` — wiring (one 1 kΩ resistor, no diode).
+- `docs/engine.md` — how the PIO program works and its timing budget.
+
+## Build
+
+Open the folder in VS Code with the Raspberry Pi Pico extension (SDK 2.2.0,
+toolchain 14_2_Rel1 — same as your other Pico projects); it configures and
+builds both targets. Or from a shell with the SDK on `PICO_SDK_PATH`:
+
+```sh
+cmake -S . -B build -G Ninja
+ninja -C build
+```
+
+Outputs: `build/capture/capture.uf2` and `build/emulator/emulator.uf2`.
+Flash each Pico W over BOOTSEL (or the VS Code tasks). Both boards log over
+USB serial.
+
+## Bring-up order
+
+1. **Capture Pico + controller only.** Serial should print `controller:
+   present`; press buttons and confirm nothing complains. A scope on GP16
+   should show a 1-byte poll every 5 ms followed by a 4-byte reply.
+2. **Emulator Pico + console only.** No BLE needed: it answers 0x00/0x01 with
+   a neutral controller. The console should see a controller (start screen
+   reacts to nothing, but no "no controller" message).
+3. **Both powered.** Emulator LED turns on when subscribed; buttons on the real
+   controller reach the console.
+
+## Status
+
+v1: buttons + stick, no pak. See `docs/engine.md` for the roadmap items.

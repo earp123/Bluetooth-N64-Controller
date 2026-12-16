@@ -1,0 +1,109 @@
+; Joybus (N64 / GameCube controller bus) engine for RP2040 PIO.
+;
+; One state machine, one GPIO, both directions. The GPIO output latch is held
+; LOW forever; the state machine only flips PINDIRS, so the line is a true
+; open-drain output (released = input, pulled high externally).
+;
+; Clock: 8 PIO cycles per microsecond (sys_clk / 15.625 at 125 MHz).
+;
+;   bit 0 : ---\______/--      3 us low, 1 us high
+;   bit 1 : ---\__/------      1 us low, 3 us high
+;   stop  : ---\__/-------     1 us low (console)  or  2 us low (device)
+;
+; Every bit starts with 1 us low, then the line equals the bit value for 2 us,
+; then 1 us high. So TX is branch-free: drive low, OUT the (inverted) bit
+; straight into PINDIRS, release.
+;
+; Pin mapping (all the same GPIO): SET base, OUT base, IN base, JMP pin.
+;
+; ---------------------------------------------------------------------------
+; CPU -> SM   (TX FIFO, one DMA burst per frame, OSR shifts LEFT, autopull 8)
+;   word 0        : (nbits - 1) << 16          header, nbits = 8 * nbytes
+;   word 1..n     : (~byte) << 24              payload, MSB first, INVERTED
+;   word n+1      : stop_loops << 24           JOYBUS_STOP_HOST / _DEVICE
+;
+; SM -> CPU   (RX FIFO, ISR shifts LEFT, autopush 8)
+;   one word per 8 received bits, byte in bits [7:0], then a terminator word
+;   [k data bits][1][7-k zeros]  (8 bits): the lowest set bit marks the end,
+;   so the CPU recovers the exact bit count. Then IRQ (0 + sm) is raised.
+;   Stop bits are received like data bits; the CPU strips them.
+; ---------------------------------------------------------------------------
+
+.program joybus
+
+.define public CYCLES_PER_US 8
+
+.wrap_target
+idle:
+    pull noblock            ; OSR = header, or X (= 0xFFFFFFFF) if TX FIFO empty
+    mov y, !osr             ; y == 0  <=>  nothing to send
+    jmp !y rx_poll
+
+; ---------------- TX ----------------
+tx_start:
+    out x, 16               ; x = nbits - 1 (rest of the header word is discarded)
+tx_bit:
+    pull ifempty block      ; fetch the next byte while the line is still released
+    set pindirs, 1 [7]      ; c0  : drive low, 1 us
+    out pindirs, 1 [15]     ; c8  : line = ~bit for 2 us
+    set pindirs, 0 [5]      ; c24 : release, 1 us high (6 + 2 loop cycles)
+    jmp x-- tx_bit          ; c30 : leaves x = 0xFFFFFFFF on exit (idle sentinel)
+    out y, 8                ; c31 : stop_loops (autopull fetches the trailer word)
+    set pindirs, 1          ; c32 : stop bit, low for 2 + stop_loops cycles
+tx_stop_low:
+    jmp y-- tx_stop_low
+    set pindirs, 0          ; release
+    wait 1 pin 0            ; let a slow pull-up finish rising before we listen
+    jmp idle
+
+; ---------------- RX ----------------
+public rx_poll:
+    jmp pin idle            ; line high: back to idle (4-cycle loop => <= 0.5 us edge jitter)
+    nop [14]                ; falling edge seen ...
+rx_sample:
+    in pins, 1              ; ... sample 2 us after the edge (high => 1, low => 0)
+    wait 1 pin 0            ; wait for the line to return high
+    set x, 17               ; gap timeout: 18 loops * 2 cycles = 4.5 us
+rx_gap:
+    jmp pin rx_gap_hi       ; still high -> keep counting
+    nop [13]                ; falling edge: next bit, sample 2 us after the edge
+    jmp rx_sample
+rx_gap_hi:
+    jmp x-- rx_gap
+rx_done:                    ; no edge for 4.5 us: frame is over
+    set y, 1
+    in y, 1                 ; terminator marker
+rx_pad:
+    in null, 1              ; pad zeros until autopush fires (ISR reads back as 0)
+    mov x, isr
+    jmp x-- rx_pad
+    mov isr, null           ; drop the one junk zero shifted in after the push
+    irq set 0 rel           ; frame complete (flag number = state machine number)
+.wrap
+
+% c-sdk {
+#include "hardware/clocks.h"
+
+// Stop-bit low time = 2 + stop_loops cycles.
+#define JOYBUS_STOP_LOOPS_HOST    6    //  8 cycles = 1 us  (console -> device)
+#define JOYBUS_STOP_LOOPS_DEVICE  14   // 16 cycles = 2 us  (device -> console)
+
+static inline void joybus_program_init(PIO pio, uint sm, uint offset, uint pin) {
+    pio_gpio_init(pio, pin);
+    gpio_pull_up(pin);                                   // weak backup only; see docs/hardware.md
+    pio_sm_set_pins_with_mask(pio, sm, 0, 1u << pin);    // output latch LOW, forever
+    pio_sm_set_pindirs_with_mask(pio, sm, 0, 1u << pin); // start released (input)
+
+    pio_sm_config c = joybus_program_get_default_config(offset);
+    sm_config_set_set_pins(&c, pin, 1);
+    sm_config_set_out_pins(&c, pin, 1);
+    sm_config_set_in_pins(&c, pin);
+    sm_config_set_jmp_pin(&c, pin);
+    sm_config_set_out_shift(&c, false, true, 8);         // shift left, autopull, 8-bit threshold
+    sm_config_set_in_shift(&c, false, true, 8);          // shift left, autopush, 8-bit threshold
+    sm_config_set_clkdiv(&c, (float)clock_get_hz(clk_sys) / (joybus_CYCLES_PER_US * 1000000.0f));
+
+    pio_sm_init(pio, sm, offset, &c);
+    pio_sm_exec(pio, sm, pio_encode_mov_not(pio_x, pio_null)); // x = 0xFFFFFFFF: "FIFO empty" sentinel
+}
+%}
